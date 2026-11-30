@@ -1,6 +1,6 @@
 # Deploy `subcont.tocpnsutbk.com` on Rumahweb
 
-GitHub Actions builds the Next.js frontend as static files and deploys it over explicit FTPS. Laravel's application files and `.env` are uploaded to `public_html/api-subcont-app`, which is denied by Apache; only Laravel's `public` files are placed in the API document root `public_html/api-subcont`.
+GitHub Actions builds the Next.js frontend as static files and deploys it over explicit FTPS. The build runner uses PHP 8.5 to match the hosting PHP version and the resolved Composer dependencies. Laravel's application files and `.env` are uploaded to `public_html/api-subcont-app`, which is denied by Apache; only Laravel's `public` files are placed in the API document root `public_html/api-subcont`.
 
 ## Hosting paths
 

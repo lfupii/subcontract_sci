@@ -1,0 +1,32 @@
+.DS_Store
+*.xlsx
+*.xlsm
+*.sqlite
+*.sqlite-*
+*.log
+*.pem
+
+# Local and production secrets
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+backend/.agents/
+backend/.claude/
+backend/.codex/
+backend/.mcp.json
+frontend/.env*
+
+# Runtime/build artifacts
+backend/vendor/
+backend/node_modules/
+backend/database/database.sqlite
+backend/storage/app/**
+!backend/storage/app/.gitignore
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/*.tsbuildinfo
+coverage/

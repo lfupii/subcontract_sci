@@ -1,0 +1,50 @@
+<?php
+
+use App\Http\Controllers\ApiController;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/login', [ApiController::class, 'login'])->middleware('throttle:5,1');
+Route::get('/health', fn () => response()->json(['ok' => true, 'database' => config('database.default')]));
+Route::middleware('auth:sanctum')->group(function () {
+    Route::get('/dashboard', [ApiController::class, 'dashboard']);
+    Route::get('/orders', [ApiController::class, 'orders']);
+    Route::get('/orders/{id}/sizes', [ApiController::class, 'orderSizes']);
+    Route::get('/orders/{id}/versions', [ApiController::class, 'orderVersions']);
+    Route::get('/imports', [ApiController::class, 'imports']);
+    Route::get('/movements', [ApiController::class, 'movements']);
+    Route::get('/compound-requirements', [ApiController::class, 'requirements']);
+    Route::post('/compound-deliveries/ocr', [ApiController::class, 'compoundOcr']);
+    Route::post('/compound-deliveries', [ApiController::class, 'recordCompoundDelivery']);
+    Route::get('/compound-deliveries/{id}/photo', [ApiController::class, 'compoundEvidence']);
+    Route::get('/compound-plan/export', [ApiController::class, 'exportCompoundPlan']);
+    Route::get('/reference', [ApiController::class, 'reference']);
+    Route::get('/compound-masters/{type}', [ApiController::class, 'compoundMasters']);
+    Route::post('/compound-masters/{type}', [ApiController::class, 'createCompoundMaster']);
+    Route::put('/compound-masters/{type}/{id}', [ApiController::class, 'updateCompoundMaster']);
+    Route::delete('/compound-masters/{type}/{id}', [ApiController::class, 'archiveCompoundMaster']);
+    Route::post('/compound-masters/{type}/{id}/restore', [ApiController::class, 'restoreCompoundMaster']);
+    Route::get('/contracts', [ApiController::class, 'contracts']);
+    Route::post('/contracts', [ApiController::class, 'createContract']);
+    Route::put('/contracts/{id}', [ApiController::class, 'updateContract']);
+    Route::get('/users', [ApiController::class, 'users']);
+    Route::post('/users', [ApiController::class, 'createUser']);
+    Route::get('/production', [ApiController::class, 'production']);
+    Route::post('/production', [ApiController::class, 'saveProduction']);
+    Route::get('/production-plans', [ApiController::class, 'productionPlans']);
+    Route::post('/production-plans', [ApiController::class, 'saveProductionPlan']);
+    Route::post('/production-plans/{id}/priority', [ApiController::class, 'assignPriority']);
+    Route::post('/production-plans/{id}/response', [ApiController::class, 'respondPriority']);
+    Route::get('/planning', [ApiController::class, 'planning']);
+    Route::get('/reports/{type}/export', [ApiController::class, 'exportReport']);
+    Route::post('/logout', [ApiController::class, 'logout']);
+    Route::post('/imports', [ApiController::class, 'upload']);
+    Route::post('/mps-balance/generate', [ApiController::class, 'generateDailyBalance']);
+    Route::post('/mps-balance/contracts', [ApiController::class, 'appendBalanceContracts']);
+    Route::get('/mps-balance/contract-balances', [ApiController::class, 'balanceContractDetails']);
+    Route::get('/mps-balance/download-latest', [ApiController::class, 'downloadLatestBalanceOrder']);
+    Route::get('/mps-balance/download/{filename}', [ApiController::class, 'downloadDailyBalance']);
+    Route::post('/imports/{id}/apply', [ApiController::class, 'applyImport']);
+    Route::post('/movements', [ApiController::class, 'recordMovement']);
+    Route::get('/user', fn (Request $request) => $request->user());
+});

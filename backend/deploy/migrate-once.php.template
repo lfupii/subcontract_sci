@@ -1,0 +1,47 @@
+<?php
+
+declare(strict_types=1);
+
+header('Content-Type: application/json; charset=utf-8');
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['ok' => false, 'message' => 'POST required']);
+    exit;
+}
+
+$expectedHash = '__TOKEN_SHA256__';
+$providedToken = (string) ($_SERVER['HTTP_X_DEPLOY_TOKEN'] ?? '');
+if ($providedToken === '' || ! hash_equals($expectedHash, hash('sha256', $providedToken))) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'message' => 'Forbidden']);
+    exit;
+}
+
+register_shutdown_function(static function (): void {
+    @unlink(__FILE__);
+});
+
+try {
+    $appRoot = dirname(__DIR__).'/api-subcont-app';
+    require $appRoot.'/vendor/autoload.php';
+    $app = require $appRoot.'/bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+
+    Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
+    $migrationOutput = Illuminate\Support\Facades\Artisan::output();
+    Illuminate\Support\Facades\Artisan::call('db:seed', [
+        '--class' => Database\Seeders\ProductionBootstrapSeeder::class,
+        '--force' => true,
+    ]);
+
+    echo json_encode([
+        'ok' => true,
+        'migrations' => $migrationOutput,
+        'seeding' => Illuminate\Support\Facades\Artisan::output(),
+    ]);
+} catch (Throwable $error) {
+    http_response_code(500);
+    error_log('Subcontract one-time deployment bootstrap failed: '.$error->getMessage());
+    echo json_encode(['ok' => false, 'message' => 'Database bootstrap failed. Check the hosting PHP error log.']);
+}

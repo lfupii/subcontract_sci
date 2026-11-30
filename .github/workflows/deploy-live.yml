@@ -1,0 +1,213 @@
+name: Deploy subcontract app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-subcontract-live
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required deployment secrets
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_DATABASE: ${{ secrets.DB_DATABASE }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          APP_KEY: ${{ secrets.APP_KEY }}
+          DEPLOY_MIGRATION_TOKEN: ${{ secrets.DEPLOY_MIGRATION_TOKEN }}
+          INITIAL_ADMIN_NAME: ${{ secrets.INITIAL_ADMIN_NAME }}
+          INITIAL_ADMIN_EMAIL: ${{ secrets.INITIAL_ADMIN_EMAIL }}
+          INITIAL_ADMIN_PASSWORD: ${{ secrets.INITIAL_ADMIN_PASSWORD }}
+        run: |
+          missing=0
+          for name in FTP_SERVER FTP_USERNAME FTP_PASSWORD DB_HOST DB_DATABASE DB_USERNAME DB_PASSWORD APP_KEY DEPLOY_MIGRATION_TOKEN INITIAL_ADMIN_NAME INITIAL_ADMIN_EMAIL INITIAL_ADMIN_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required GitHub Actions secret: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Add the listed secrets in Settings > Secrets and variables > Actions before deploying."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build static frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: https://api.subcont.tocpnsutbk.com/api
+          NEXT_TELEMETRY_DISABLED: 1
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: bcmath, ctype, curl, dom, fileinfo, gd, mbstring, mysql, openssl, pdo, pdo_mysql, tokenizer, xml, zip
+          coverage: none
+          tools: composer:v2
+
+      - name: Install production PHP dependencies
+        working-directory: backend
+        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Prepare deploy packages
+        env:
+          APP_KEY: ${{ secrets.APP_KEY }}
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT || '3306' }}
+          DB_DATABASE: ${{ secrets.DB_DATABASE }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DEPLOY_MIGRATION_TOKEN: ${{ secrets.DEPLOY_MIGRATION_TOKEN }}
+          INITIAL_ADMIN_NAME: ${{ secrets.INITIAL_ADMIN_NAME }}
+          INITIAL_ADMIN_EMAIL: ${{ secrets.INITIAL_ADMIN_EMAIL }}
+          INITIAL_ADMIN_PASSWORD: ${{ secrets.INITIAL_ADMIN_PASSWORD }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          rm -rf deploy
+          mkdir -p deploy/frontend deploy/api-public deploy/api-app
+          cp -R frontend/out/. deploy/frontend/
+          rsync -a backend/ deploy/api-app/ \
+            --exclude='public/' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='database/database.sqlite' \
+            --exclude='node_modules/' \
+            --exclude='.codex/' \
+            --exclude='.mcp.json' \
+            --exclude='.phpunit.result.cache' \
+            --exclude='storage/logs/*.log' \
+            --exclude='storage/app/***'
+          cp backend/deploy/private-app.htaccess deploy/api-app/.htaccess
+          mkdir -p deploy/api-app/storage/app/state deploy/api-app/storage/app/exports deploy/api-app/storage/app/imports deploy/api-app/storage/app/compound-evidence
+          touch deploy/api-app/storage/app/state/.gitkeep deploy/api-app/storage/app/exports/.gitkeep deploy/api-app/storage/app/imports/.gitkeep deploy/api-app/storage/app/compound-evidence/.gitkeep
+          cp -R backend/public/. deploy/api-public/
+          cp backend/deploy/api-index.php deploy/api-public/index.php
+          cat >> deploy/api-public/.htaccess <<'HTACCESS'
+
+          <FilesMatch "^\.">
+              Require all denied
+          </FilesMatch>
+          HTACCESS
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = {
+              'APP_NAME': 'Subcontract SCI',
+              'APP_ENV': 'production',
+              'APP_KEY': os.environ['APP_KEY'],
+              'APP_DEBUG': 'false',
+              'APP_URL': 'https://api.subcont.tocpnsutbk.com',
+              'APP_TIMEZONE': 'Asia/Jakarta',
+              'DB_CONNECTION': 'mysql',
+              'DB_HOST': os.environ['DB_HOST'],
+              'DB_PORT': os.environ['DB_PORT'],
+              'DB_DATABASE': os.environ['DB_DATABASE'],
+              'DB_USERNAME': os.environ['DB_USERNAME'],
+              'DB_PASSWORD': os.environ['DB_PASSWORD'],
+              'CACHE_STORE': 'file',
+              'SESSION_DRIVER': 'file',
+              'QUEUE_CONNECTION': 'sync',
+              'FILESYSTEM_DISK': 'local',
+              'LOG_CHANNEL': 'single',
+              'LOG_LEVEL': 'error',
+              'CORS_ALLOWED_ORIGINS': 'https://subcont.tocpnsutbk.com',
+              'INITIAL_ADMIN_NAME': os.environ['INITIAL_ADMIN_NAME'],
+              'INITIAL_ADMIN_EMAIL': os.environ['INITIAL_ADMIN_EMAIL'],
+              'INITIAL_ADMIN_PASSWORD': os.environ['INITIAL_ADMIN_PASSWORD'],
+          }
+
+          def dotenv_quote(value: str) -> str:
+              escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('\n', '\\n')
+              return f'"{escaped}"'
+
+          Path('deploy/api-app/.env').write_text(
+              ''.join(f'{key}={dotenv_quote(value)}\n' for key, value in values.items()),
+              encoding='utf-8',
+          )
+
+          token_hash = __import__('hashlib').sha256(os.environ['DEPLOY_MIGRATION_TOKEN'].encode()).hexdigest()
+          template = Path('backend/deploy/migrate-once.php.template').read_text(encoding='utf-8')
+          script = template.replace('__TOKEN_SHA256__', token_hash)
+          Path(f"deploy/api-public/setup-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.php").write_text(script, encoding='utf-8')
+          PY
+
+      - name: Deploy frontend over explicit FTPS
+        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          port: ${{ secrets.FTP_PORT || '21' }}
+          protocol: ftps
+          local-dir: deploy/frontend/
+          server-dir: subcont/
+          security: strict
+
+      - name: Deploy private Laravel application over explicit FTPS
+        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          port: ${{ secrets.FTP_PORT || '21' }}
+          protocol: ftps
+          local-dir: deploy/api-app/
+          server-dir: api-subcont-app/
+          security: strict
+
+      - name: Deploy Laravel public files over explicit FTPS
+        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          port: ${{ secrets.FTP_PORT || '21' }}
+          protocol: ftps
+          local-dir: deploy/api-public/
+          server-dir: api-subcont/
+          security: strict
+
+      - name: Run database migrations and bootstrap over HTTPS
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          DEPLOY_MIGRATION_TOKEN: ${{ secrets.DEPLOY_MIGRATION_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 8 --retry-delay 5 --retry-all-errors \
+            --request POST \
+            --header "X-Deploy-Token: ${DEPLOY_MIGRATION_TOKEN}" \
+            "https://api.subcont.tocpnsutbk.com/setup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.php"
+          echo

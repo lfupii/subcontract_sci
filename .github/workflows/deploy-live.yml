@@ -169,7 +169,7 @@ jobs:
           protocol: ftps
           local-dir: deploy/frontend/
           server-dir: subcont/
-          security: strict
+          security: loose
 
       - name: Deploy private Laravel application over explicit FTPS
         uses: SamKirkland/FTP-Deploy-Action@v4.4.0
@@ -181,7 +181,7 @@ jobs:
           protocol: ftps
           local-dir: deploy/api-app/
           server-dir: api-subcont-app/
-          security: strict
+          security: loose
 
       - name: Deploy Laravel public files over explicit FTPS
         uses: SamKirkland/FTP-Deploy-Action@v4.4.0
@@ -193,7 +193,7 @@ jobs:
           protocol: ftps
           local-dir: deploy/api-public/
           server-dir: api-subcont/
-          security: strict
+          security: loose
 
       - name: Run database migrations and bootstrap over HTTPS
         env:

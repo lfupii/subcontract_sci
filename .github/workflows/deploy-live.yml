@@ -159,7 +159,7 @@ jobs:
           script = template.replace('__TOKEN_SHA256__', token_hash)
           script = script.replace('__RUN_ID__', os.environ['GITHUB_RUN_ID'])
           script = script.replace('__RUN_ATTEMPT__', os.environ['GITHUB_RUN_ATTEMPT'])
-          Path(f"deploy/api-public/setup-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.php").write_text(script, encoding='utf-8')
+          Path(f"deploy/setup-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.php").write_text(script, encoding='utf-8')
           PY
 
           python3 - <<'PY'
@@ -210,6 +210,9 @@ jobs:
               "cpanel:$package_dir/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$name.zip" \
               --retries 2 --low-level-retries 3 --contimeout 20s --timeout 10m --log-level INFO
           done
+          bootstrap="setup-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.php"
+          rclone copyto "deploy/$bootstrap" "cpanel:api-subcont/$bootstrap" \
+            --retries 2 --low-level-retries 3 --contimeout 20s --timeout 2m --log-level INFO
 
       - name: Run database migrations and bootstrap over HTTPS
         env:

@@ -4,9 +4,10 @@ use App\Http\Controllers\ApiController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
-Route::post('/login', [ApiController::class, 'login'])->middleware('throttle:5,1');
+Route::post('/login', [ApiController::class, 'login'])->middleware('throttle:30,1');
+Route::post('/signup', [ApiController::class, 'signup'])->middleware('throttle:3,1');
 Route::get('/health', fn () => response()->json(['ok' => true, 'database' => config('database.default')]));
-Route::middleware('auth:sanctum')->group(function () {
+Route::middleware(['auth:sanctum', 'role.access'])->group(function () {
     Route::get('/dashboard', [ApiController::class, 'dashboard']);
     Route::get('/orders', [ApiController::class, 'orders']);
     Route::get('/orders/{id}/sizes', [ApiController::class, 'orderSizes']);
@@ -29,6 +30,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/contracts/{id}', [ApiController::class, 'updateContract']);
     Route::get('/users', [ApiController::class, 'users']);
     Route::post('/users', [ApiController::class, 'createUser']);
+    Route::patch('/users/{id}', [ApiController::class, 'updateUserRole']);
+    Route::post('/users/{id}/password', [ApiController::class, 'resetUserPassword']);
     Route::get('/production', [ApiController::class, 'production']);
     Route::post('/production', [ApiController::class, 'saveProduction']);
     Route::get('/production-plans', [ApiController::class, 'productionPlans']);

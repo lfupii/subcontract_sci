@@ -24,12 +24,59 @@ class ApiController extends Controller
     public function login(Request $request)
     {
         $data = $request->validate(['email' => 'required|email', 'password' => 'required|string']);
-        $user = User::where('email', $data['email'])->first();
-        if (! $user || ! Hash::check($data['password'], $user->password)) {
-            return response()->json(['message' => 'Email atau password salah.'], 422);
+        $email = mb_strtolower(trim($data['email']));
+        $ipAddress = (string) $request->ip();
+        $attempt = DB::table('login_attempts')->where('email', $email)->first();
+        if ($attempt?->locked_at) {
+            return response()->json(['message' => 'Percobaan login mencapai 6 kali. Gunakan lupa password dan hubungi admin untuk membuka akun.', 'locked' => true], 423);
         }
 
-        return response()->json(['token' => $user->createToken('local-browser')->plainTextToken, 'user' => ['name' => $user->name, 'email' => $user->email, 'role' => $user->role]]);
+        if ($attempt?->blocked_until && Carbon::parse($attempt->blocked_until)->isFuture()) {
+            $seconds = Carbon::parse($attempt->blocked_until)->diffInSeconds(now());
+
+            return response()->json(['message' => "Terlalu banyak percobaan. Coba lagi dalam {$seconds} detik.", 'retry_after' => $seconds], 429);
+        }
+
+        $user = User::whereRaw('LOWER(email) = ?', [$email])->first();
+        $passwordIsValid = $user ? Hash::check($data['password'], $user->password) : Hash::check($data['password'], '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2uheWG/igi.');
+        if (! $user || ! $passwordIsValid) {
+            $attempts = (int) ($attempt?->attempts ?? 0) + 1;
+            $blockedUntil = $attempts === 3 ? now()->addMinute() : ($attempts === 5 ? now()->addMinutes(3) : null);
+            $lockedAt = $attempts >= 6 ? now() : null;
+            DB::table('login_attempts')->updateOrInsert(
+                ['email' => $email],
+                ['ip_address' => $ipAddress, 'attempts' => $attempts, 'blocked_until' => $blockedUntil, 'locked_at' => $lockedAt, 'updated_at' => now(), 'created_at' => $attempt?->created_at ?? now()],
+            );
+
+            if ($lockedAt) {
+                return response()->json(['message' => 'Percobaan login mencapai 6 kali. Gunakan lupa password dan hubungi admin untuk membuka akun.', 'locked' => true], 423);
+            }
+            if ($blockedUntil) {
+                $seconds = $blockedUntil->diffInSeconds(now());
+
+                return response()->json(['message' => "Email atau password salah. Login dijeda {$seconds} detik.", 'retry_after' => $seconds], 429);
+            }
+
+            return response()->json(['message' => 'Email atau password salah.', 'attempts_remaining' => $attempts < 3 ? 3 - $attempts : 5 - $attempts], 422);
+        }
+
+        DB::table('login_attempts')->where('email', $email)->delete();
+        if (! $user->is_active) {
+            return response()->json(['message' => 'Akun menunggu persetujuan admin sebelum dapat mengakses data.'], 403);
+        }
+
+        return response()->json(['token' => $user->createToken('browser-session')->plainTextToken, 'user' => ['name' => $user->name, 'email' => $user->email, 'role' => $user->role]]);
+    }
+
+    public function signup(Request $request)
+    {
+        $request->merge(['email' => mb_strtolower(trim((string) $request->input('email')))]);
+        $data = $request->validate(['name' => 'required|string|max:150', 'email' => 'required|email|max:190|unique:users,email', 'password' => 'required|string|min:10|max:100|confirmed']);
+        $user = User::create(['name' => trim($data['name']), 'email' => mb_strtolower(trim($data['email'])), 'password' => $data['password']]);
+        $user->forceFill(['role' => 'read', 'is_active' => false])->save();
+        DB::table('login_attempts')->where('email', $user->email)->delete();
+
+        return response()->json(['message' => 'Pendaftaran berhasil. Tunggu persetujuan admin sebelum masuk dan melihat data.'], 201);
     }
 
     public function logout(Request $request)
@@ -41,7 +88,7 @@ class ApiController extends Controller
 
     public function dashboard(Request $request, BalanceOrderDashboardService $balanceDashboard)
     {
-        $isVendor = $request->user()?->role === 'vendor';
+        $isVendor = $request->user()?->vendor_id !== null;
         if (! $this->canOperate($request) && ! $isVendor) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }$vendorId = $isVendor ? $request->user()->vendor_id : null;
@@ -106,11 +153,11 @@ class ApiController extends Controller
 
     public function balanceContractDetails(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
 
-        $isVendor = $request->user()?->role === 'vendor';
+        $isVendor = $request->user()?->vendor_id !== null;
         $vendorId = $isVendor ? $request->user()->vendor_id : null;
         if ($isVendor && ! $vendorId) {
             return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
@@ -137,6 +184,7 @@ class ApiController extends Controller
         $book = $reader->load($path);
         if (! $book->sheetNameExists('SUMMARY')) {
             $book->disconnectWorksheets();
+
             return response()->json(['contracts' => []]);
         }
 
@@ -217,11 +265,11 @@ class ApiController extends Controller
 
     public function orders(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $query = DB::table('orders')->join('vendors', 'vendors.id', '=', 'orders.vendor_id')->join('components', 'components.id', '=', 'orders.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'orders.contract_id')->select('orders.*', 'vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             if (! $request->user()->vendor_id) {
                 return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
             }$query->where('orders.vendor_id', $request->user()->vendor_id);
@@ -238,10 +286,10 @@ class ApiController extends Controller
 
     public function orderSizes(Request $request, int $id)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
-        $order = DB::table('orders')->where('id', $id)->when($request->user()->role === 'vendor', fn ($q) => $q->where('vendor_id', $request->user()->vendor_id))->first();
+        $order = DB::table('orders')->where('id', $id)->when($request->user()->vendor_id !== null, fn ($q) => $q->where('vendor_id', $request->user()->vendor_id))->first();
         if (! $order) {
             abort(404);
         }
@@ -255,10 +303,10 @@ class ApiController extends Controller
 
     public function orderVersions(Request $request, int $id)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
-        $order = DB::table('orders')->where('id', $id)->when($request->user()->role === 'vendor', fn ($q) => $q->where('vendor_id', $request->user()->vendor_id))->first();
+        $order = DB::table('orders')->where('id', $id)->when($request->user()->vendor_id !== null, fn ($q) => $q->where('vendor_id', $request->user()->vendor_id))->first();
         if (! $order) {
             abort(404);
         }
@@ -395,17 +443,17 @@ class ApiController extends Controller
 
     public function requirements(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $q = DB::table('compound_requirements')->join('vendors', 'vendors.id', '=', 'compound_requirements.vendor_id')->join('components', 'components.id', '=', 'compound_requirements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_requirements.contract_id')->select('compound_requirements.*', 'vendors.name as vendor', 'vendors.code as vendor_code', 'components.code as component', 'subcontract_contracts.contract_code')
             ->selectSub(function ($sub) {
                 $sub->from('compound_movements')->selectRaw("COALESCE(SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg WHEN movement_type='return' THEN -quantity_kg ELSE 0 END),0)")->whereColumn('compound_movements.compound_requirement_id', 'compound_requirements.id');
             }, 'sent_kg');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             $q->where('compound_requirements.vendor_id', $request->user()->vendor_id);
         }
-        if ($request->filled('vendor_code') && $request->user()->role !== 'vendor') {
+        if ($request->filled('vendor_code') && $request->user()->vendor_id === null) {
             $q->where('vendors.code', $request->string('vendor_code')->toString());
         }
         $q->whereRaw('COALESCE(compound_requirements.required_kg, 0) > (SELECT COALESCE(SUM(CASE WHEN cm.movement_type = \'dispatch\' THEN cm.quantity_kg WHEN cm.movement_type = \'return\' THEN -cm.quantity_kg ELSE 0 END), 0) FROM compound_movements cm WHERE cm.compound_requirement_id = compound_requirements.id)');
@@ -465,6 +513,9 @@ class ApiController extends Controller
         if (! $requirement) {
             return response()->json(['message' => 'Baris kebutuhan compound tidak ditemukan.'], 404);
         }
+        if ($request->user()->vendor_id !== null && (int) $request->user()->vendor_id !== (int) $requirement->vendor_id) {
+            return response()->json(['message' => 'Akun vendor hanya dapat mencatat pengiriman untuk kebutuhannya sendiri.'], 403);
+        }
         $bags = (int) $d['bag_count'];
         $extra = (float) ($d['additional_kg'] ?? 0);
         $kg = $bags * 25 + $extra;
@@ -520,7 +571,7 @@ class ApiController extends Controller
         if (! $movement || ! $movement->evidence_path || ! Storage::disk('local')->exists($movement->evidence_path)) {
             abort(404);
         }
-        if ($request->user()->role === 'vendor' && $request->user()->vendor_id !== $movement->vendor_id) {
+        if ($request->user()->vendor_id !== null && $request->user()->vendor_id !== $movement->vendor_id) {
             abort(403);
         }
 
@@ -536,7 +587,7 @@ class ApiController extends Controller
         abort_unless(in_array($status, ['pending', 'sent'], true), 422);
         $query = DB::table('compound_requirements')->join('vendors', 'vendors.id', '=', 'compound_requirements.vendor_id')->join('components', 'components.id', '=', 'compound_requirements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_requirements.contract_id')->select('vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code', 'compound_requirements.tooling', 'compound_requirements.formula', 'compound_requirements.model', 'compound_requirements.color', 'compound_requirements.pairs', 'compound_requirements.required_kg', 'compound_requirements.source_row', 'compound_requirements.id');
         $rows = $query->orderBy('vendors.name')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_requirements.model')->get();
-        $book = new Spreadsheet();
+        $book = new Spreadsheet;
         $sheet = $book->getActiveSheet();
         $sheet->setTitle($status === 'sent' ? 'Sudah Dikirim' : 'Belum Dikirim');
         $headers = ['Vendor', 'Component', 'Kontrak', 'Tooling', 'Formula', 'Model', 'Warna', 'Pairs', 'Kebutuhan KG', 'Terkirim KG', 'Sisa KG', 'Baris PRINT'];
@@ -545,14 +596,20 @@ class ApiController extends Controller
         foreach ($rows as $row) {
             $sent = (float) DB::table('compound_movements')->where('compound_requirement_id', $row->id)->selectRaw("COALESCE(SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg WHEN movement_type='return' THEN -quantity_kg ELSE 0 END),0) as amount")->value('amount');
             $remaining = max(0, (float) $row->required_kg - $sent);
-            if (($status === 'pending' && $remaining <= 0) || ($status === 'sent' && $sent <= 0)) continue;
+            if (($status === 'pending' && $remaining <= 0) || ($status === 'sent' && $sent <= 0)) {
+                continue;
+            }
             $sheet->fromArray([$row->vendor, $row->component, $row->contract_code, $row->tooling, $row->formula, $row->model, $row->color, $row->pairs, $row->required_kg, $sent, $remaining, $row->source_row], null, 'A'.$line++);
         }
         $sheet->getStyle('A1:L1')->getFont()->setBold(true);
-        foreach (range('A', 'L') as $column) $sheet->getColumnDimension($column)->setAutoSize(true);
+        foreach (range('A', 'L') as $column) {
+            $sheet->getColumnDimension($column)->setAutoSize(true);
+        }
         $filename = 'Compound_'.($status === 'sent' ? 'Sudah_Dikirim' : 'Belum_Dikirim').'_'.now()->format('Ymd_His').'.xlsx';
         $path = storage_path('app/exports/'.$filename);
-        if (! is_dir(dirname($path))) mkdir(dirname($path), 0775, true);
+        if (! is_dir(dirname($path))) {
+            mkdir(dirname($path), 0775, true);
+        }
         (new Xlsx($book))->save($path);
 
         return response()->download($path, $filename)->deleteFileAfterSend(true);
@@ -560,11 +617,11 @@ class ApiController extends Controller
 
     public function reference(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
-        $vendorId = $request->user()->role === 'vendor' ? $request->user()->vendor_id : null;
-        if ($request->user()->role === 'vendor' && ! $vendorId) {
+        $vendorId = $request->user()->vendor_id !== null ? $request->user()->vendor_id : null;
+        if ($request->user()->vendor_id !== null && ! $vendorId) {
             return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
         }
         $vc = DB::table('vendor_components')->join('vendors', 'vendors.id', '=', 'vendor_components.vendor_id')->join('components', 'components.id', '=', 'vendor_components.component_id')->select('vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component_code', 'components.name as component')->when($vendorId, fn ($q) => $q->where('vendor_components.vendor_id', $vendorId))->orderBy('vendors.code')->orderBy('components.code')->get();
@@ -577,7 +634,7 @@ class ApiController extends Controller
 
     public function compoundMasters(Request $request, string $type)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $table = match ($type) {
@@ -587,7 +644,7 @@ class ApiController extends Controller
             return response()->json(['message' => 'Jenis master tidak dikenal.'], 404);
         }
         $query = DB::table($table)->orderBy('active', 'desc')->orderBy($type === 'formulas' ? 'formula_code' : 'name');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             $query->where('active', true);
         }
 
@@ -596,8 +653,8 @@ class ApiController extends Controller
 
     public function createCompoundMaster(Request $request, string $type)
     {
-        if (! in_array($request->user()?->role, ['admin', 'compound'], true)) {
-            return response()->json(['message' => 'Hanya admin/Compound Division dapat mengelola master compound.'], 403);
+        if (! in_array($request->user()?->role, ['admin', 'write', 'compound'], true)) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         if ($type === 'formulas') {
             $d = $request->validate(['formula_code' => 'required|string|max:100', 'name' => 'nullable|string|max:150', 'notes' => 'nullable|string|max:1000']);
@@ -608,6 +665,9 @@ class ApiController extends Controller
                 return response()->json(['message' => 'Formula tersebut sudah ada.'], 422);
             }
             if ($existing) {
+                if ($request->user()?->role !== 'admin') {
+                    return response()->json(['message' => 'Hanya admin dapat mengaktifkan kembali master compound yang diarsipkan.'], 403);
+                }
                 DB::table('compound_formulas')->where('id', $existing->id)->update(['formula_code' => $code, 'name' => $d['name'] ?? null, 'notes' => $d['notes'] ?? null, 'active' => true, 'updated_at' => now()]);
                 $id = $existing->id;
             } else {
@@ -624,6 +684,9 @@ class ApiController extends Controller
                 return response()->json(['message' => 'Warna compound tersebut sudah ada.'], 422);
             }
             if ($existing) {
+                if ($request->user()?->role !== 'admin') {
+                    return response()->json(['message' => 'Hanya admin dapat mengaktifkan kembali master compound yang diarsipkan.'], 403);
+                }
                 DB::table('compound_colors')->where('id', $existing->id)->update(['name' => $name, 'notes' => $d['notes'] ?? null, 'active' => true, 'updated_at' => now()]);
                 $id = $existing->id;
             } else {
@@ -850,15 +913,17 @@ class ApiController extends Controller
 
     public function movements(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
-        }$vendorId = $request->user()->role === 'vendor' ? $request->user()->vendor_id : null;
-        if ($request->user()->role === 'vendor' && ! $vendorId) {
+        }$vendorId = $request->user()->vendor_id !== null ? $request->user()->vendor_id : null;
+        if ($request->user()->vendor_id !== null && ! $vendorId) {
             return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
         }
-        if ($request->user()->role !== 'vendor' && $request->filled('vendor_code')) {
+        if ($request->user()->vendor_id === null && $request->filled('vendor_code')) {
             $vendorId = DB::table('vendors')->where('code', $request->string('vendor_code')->toString())->value('id');
-            if (! $vendorId) return response()->json(['message' => 'Vendor tidak ditemukan.'], 422);
+            if (! $vendorId) {
+                return response()->json(['message' => 'Vendor tidak ditemukan.'], 422);
+            }
         }
         $rows = DB::table('compound_movements')->join('vendors', 'vendors.id', '=', 'compound_movements.vendor_id')->join('components', 'components.id', '=', 'compound_movements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_movements.contract_id')->select('compound_movements.*', 'vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code')->when($vendorId, fn ($q) => $q->where('compound_movements.vendor_id', $vendorId))->orderByDesc('movement_date')->orderByDesc('id')->paginate(30);
         $summary = DB::table('compound_movements')->join('vendors', 'vendors.id', '=', 'compound_movements.vendor_id')->join('components', 'components.id', '=', 'compound_movements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_movements.contract_id')->selectRaw("vendors.name as vendor, components.code as component, subcontract_contracts.contract_code as contract, tooling, formula, model, color, SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg ELSE 0 END) as dispatched_kg, SUM(CASE WHEN movement_type='receipt' THEN quantity_kg ELSE 0 END) as received_kg, SUM(CASE WHEN movement_type='return' THEN quantity_kg ELSE 0 END) as returned_kg")->when($vendorId, fn ($q) => $q->where('compound_movements.vendor_id', $vendorId))->groupBy('vendors.name', 'components.code', 'subcontract_contracts.contract_code', 'tooling', 'formula', 'model', 'color')->get();
@@ -868,14 +933,14 @@ class ApiController extends Controller
 
     public function recordMovement(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Role tidak memiliki izin mencatat pergerakan.'], 403);
         }
         $d = $request->validate(['vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_id' => 'nullable|integer|exists:subcontract_contracts,id', 'movement_type' => 'required|in:dispatch,receipt,return', 'tooling' => 'nullable|string|max:100', 'formula' => 'nullable|string|max:100', 'model' => 'nullable|string|max:200', 'color' => 'nullable|string|max:200', 'quantity_kg' => 'required|numeric|gt:0|max:999999', 'movement_date' => 'required|date', 'reference' => 'nullable|string|max:150', 'notes' => 'nullable|string|max:2000']);
         $vendor = DB::table('vendors')->where('code', $d['vendor_code'])->value('id');
         $component = DB::table('components')->where('code', $d['component_code'])->value('id');
         unset($d['vendor_code'],$d['component_code']);
-        if ($request->user()->role === 'vendor' && ($request->user()->vendor_id !== $vendor || $d['movement_type'] !== 'return')) {
+        if ($request->user()->vendor_id !== null && ($request->user()->vendor_id !== $vendor || $d['movement_type'] !== 'return')) {
             return response()->json(['message' => 'Akun vendor hanya dapat mencatat pengembalian compound miliknya.'], 403);
         }
         if (! DB::table('vendor_components')->where('vendor_id', $vendor)->where('component_id', $component)->exists()) {
@@ -910,13 +975,13 @@ class ApiController extends Controller
 
     public function contracts(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
-        }if ($request->user()->role === 'vendor' && ! $request->user()->vendor_id) {
+        }if ($request->user()->vendor_id !== null && ! $request->user()->vendor_id) {
             return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
         }
         $q = DB::table('subcontract_contracts')->join('vendors', 'vendors.id', '=', 'subcontract_contracts.vendor_id')->join('components', 'components.id', '=', 'subcontract_contracts.component_id')->select('subcontract_contracts.*', 'vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             $q->where('subcontract_contracts.vendor_id', $request->user()->vendor_id);
         }
 
@@ -925,8 +990,8 @@ class ApiController extends Controller
 
     public function createContract(Request $request)
     {
-        if ($request->user()?->role !== 'admin') {
-            return response()->json(['message' => 'Hanya admin dapat membuat master kontrak.'], 403);
+        if (! in_array($request->user()?->role, ['admin', 'write'], true)) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $d = $request->validate(['vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_code' => 'required|string|max:60', 'contract_number' => 'nullable|integer|min:1', 'contract_year' => 'nullable|integer|min:2000|max:2100', 'source_reference' => 'nullable|string|max:120']);
         $vendor = DB::table('vendors')->where('code', $d['vendor_code'])->value('id');
@@ -973,7 +1038,7 @@ class ApiController extends Controller
             return response()->json(['message' => 'Hanya admin dapat mengelola akun.'], 403);
         }
 
-        return response()->json(DB::table('users')->leftJoin('vendors', 'vendors.id', '=', 'users.vendor_id')->select('users.id', 'users.name', 'users.email', 'users.role', 'users.vendor_id', 'vendors.code as vendor_code', 'vendors.name as vendor')->orderBy('users.name')->get());
+        return response()->json(DB::table('users')->leftJoin('vendors', 'vendors.id', '=', 'users.vendor_id')->select('users.id', 'users.name', 'users.email', 'users.role', 'users.is_active', 'users.vendor_id', 'vendors.code as vendor_code', 'vendors.name as vendor')->orderBy('users.name')->get());
     }
 
     public function createUser(Request $request)
@@ -981,24 +1046,52 @@ class ApiController extends Controller
         if ($request->user()?->role !== 'admin') {
             return response()->json(['message' => 'Hanya admin dapat membuat akun.'], 403);
         }
-        $d = $request->validate(['name' => 'required|string|max:150', 'email' => 'required|email|max:190|unique:users,email', 'password' => 'required|string|min:10|max:100', 'role' => 'required|in:admin,planner,compound,warehouse,vendor', 'vendor_code' => 'nullable|exists:vendors,code']);
-        $vendorId = isset($d['vendor_code']) ? DB::table('vendors')->where('code', $d['vendor_code'])->value('id') : null;
-        if ($d['role'] === 'vendor' && ! $vendorId) {
-            return response()->json(['message' => 'Akun vendor wajib ditautkan ke vendor.'], 422);
-        }
-        $id = DB::table('users')->insertGetId(['name' => $d['name'], 'email' => $d['email'], 'password' => Hash::make($d['password']), 'role' => $d['role'], 'vendor_id' => $vendorId, 'created_at' => now(), 'updated_at' => now()]);
-        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.created', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['email' => $d['email'], 'role' => $d['role'], 'vendor_id' => $vendorId]), 'created_at' => now(), 'updated_at' => now()]);
+        $request->merge(['email' => mb_strtolower(trim((string) $request->input('email')))]);
+        $d = $request->validate(['name' => 'required|string|max:150', 'email' => 'required|email|max:190|unique:users,email', 'password' => 'required|string|min:10|max:100', 'role' => 'required|in:admin,write,read']);
+        $id = DB::table('users')->insertGetId(['name' => $d['name'], 'email' => mb_strtolower(trim($d['email'])), 'password' => Hash::make($d['password']), 'role' => $d['role'], 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.created', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['email' => $d['email'], 'role' => $d['role']]), 'created_at' => now(), 'updated_at' => now()]);
 
         return response()->json(['ok' => true, 'id' => $id], 201);
     }
 
+    public function updateUserRole(Request $request, int $id)
+    {
+        if ($request->user()?->role !== 'admin') {
+            return response()->json(['message' => 'Hanya admin dapat mengubah peran akun.'], 403);
+        }
+        $data = $request->validate(['role' => 'required|in:admin,write,read']);
+        $target = User::findOrFail($id);
+        if ($target->role === 'admin' && $data['role'] !== 'admin' && User::where('role', 'admin')->count() <= 1) {
+            return response()->json(['message' => 'Admin terakhir tidak dapat diturunkan perannya.'], 422);
+        }
+        $target->forceFill(['role' => $data['role'], 'is_active' => true, 'vendor_id' => $data['role'] === 'admin' ? null : $target->vendor_id])->save();
+        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.role_updated', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['role' => $data['role']]), 'created_at' => now(), 'updated_at' => now()]);
+
+        return response()->json(['ok' => true]);
+    }
+
+    public function resetUserPassword(Request $request, int $id)
+    {
+        if ($request->user()?->role !== 'admin') {
+            return response()->json(['message' => 'Hanya admin dapat mengatur ulang kata sandi.'], 403);
+        }
+        $data = $request->validate(['password' => 'required|string|min:10|max:100']);
+        $target = User::findOrFail($id);
+        $target->forceFill(['password' => Hash::make($data['password'])])->save();
+        $target->tokens()->delete();
+        DB::table('login_attempts')->where('email', mb_strtolower($target->email))->delete();
+        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.password_reset', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['unlocked' => true]), 'created_at' => now(), 'updated_at' => now()]);
+
+        return response()->json(['ok' => true, 'message' => 'Kata sandi diatur ulang dan akun dibuka.']);
+    }
+
     public function production(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $q = DB::table('vendor_production_records')->join('vendors', 'vendors.id', '=', 'vendor_production_records.vendor_id')->join('components', 'components.id', '=', 'vendor_production_records.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'vendor_production_records.contract_id')->select('vendor_production_records.*', 'vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             $q->where('vendor_production_records.vendor_id', $request->user()->vendor_id);
         }
 
@@ -1007,13 +1100,13 @@ class ApiController extends Controller
 
     public function saveProduction(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $d = $request->validate(['id' => 'nullable|integer|exists:vendor_production_records,id', 'vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_id' => 'nullable|integer|exists:subcontract_contracts,id', 'model' => 'required|string|max:200', 'color' => 'required|string|max:200', 'status' => 'required|in:Waiting,Preparing,Production,Completed,Hold', 'planned_quantity' => 'nullable|integer|min:0', 'actual_quantity' => 'nullable|integer|min:0', 'production_start_date' => 'nullable|date', 'expected_completion_date' => 'nullable|date', 'notes' => 'nullable|string|max:2000']);
         $vendor = DB::table('vendors')->where('code', $d['vendor_code'])->value('id');
         $component = DB::table('components')->where('code', $d['component_code'])->value('id');
-        if ($request->user()->role === 'vendor' && $request->user()->vendor_id !== $vendor) {
+        if ($request->user()->vendor_id !== null && $request->user()->vendor_id !== $vendor) {
             return response()->json(['message' => 'Akun vendor hanya dapat mengubah data miliknya.'], 403);
         }
         if (! DB::table('vendor_components')->where('vendor_id', $vendor)->where('component_id', $component)->exists()) {
@@ -1049,11 +1142,11 @@ class ApiController extends Controller
 
     public function productionPlans(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $q = DB::table('vendor_daily_plans')->join('vendors', 'vendors.id', '=', 'vendor_daily_plans.vendor_id')->join('components', 'components.id', '=', 'vendor_daily_plans.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'vendor_daily_plans.contract_id')->leftJoin('production_priorities', 'production_priorities.plan_id', '=', 'vendor_daily_plans.id')->select('vendor_daily_plans.*', 'vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code', 'production_priorities.original_priority', 'production_priorities.assigned_priority', 'production_priorities.reason as priority_reason', 'production_priorities.vendor_response')->orderBy('plan_date')->orderByDesc('priority');
-        if ($request->user()->role === 'vendor') {
+        if ($request->user()->vendor_id !== null) {
             $q->where('vendor_daily_plans.vendor_id', $request->user()->vendor_id);
         }if ($request->filled('from')) {
             $q->whereDate('plan_date', '>=', $request->query('from'));
@@ -1066,13 +1159,13 @@ class ApiController extends Controller
 
     public function saveProductionPlan(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $d = $request->validate(['vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_id' => 'nullable|integer|exists:subcontract_contracts,id', 'model' => 'required|string|max:200', 'color' => 'required|string|max:200', 'plan_date' => 'required|date', 'plan_type' => 'required|in:today,tomorrow', 'planned_quantity' => 'nullable|integer|min:0', 'priority' => 'required|in:Critical,High,Normal,Low', 'status' => 'required|in:Planned,In progress,Done,Hold', 'activity' => 'nullable|string|max:1000', 'notes' => 'nullable|string|max:2000']);
         $vendor = DB::table('vendors')->where('code', $d['vendor_code'])->value('id');
         $component = DB::table('components')->where('code', $d['component_code'])->value('id');
-        if ($request->user()->role === 'vendor' && $request->user()->vendor_id !== $vendor) {
+        if ($request->user()->vendor_id !== null && $request->user()->vendor_id !== $vendor) {
             return response()->json(['message' => 'Akun vendor hanya dapat mengubah data miliknya.'], 403);
         }
         if (! DB::table('vendor_components')->where('vendor_id', $vendor)->where('component_id', $component)->exists()) {
@@ -1081,7 +1174,7 @@ class ApiController extends Controller
         if (! empty($d['contract_id']) && ! DB::table('subcontract_contracts')->where('id', $d['contract_id'])->where('vendor_id', $vendor)->where('component_id', $component)->exists()) {
             return response()->json(['message' => 'Kontrak tidak cocok dengan vendor/component.'], 422);
         }
-        $id = DB::table('vendor_daily_plans')->insertGetId(['vendor_id' => $vendor, 'component_id' => $component, 'contract_id' => $d['contract_id'] ?? null, 'model' => $d['model'], 'color' => $d['color'], 'plan_date' => $d['plan_date'], 'plan_type' => $d['plan_type'], 'planned_quantity' => $d['planned_quantity'] ?? null, 'priority' => $request->user()->role === 'vendor' ? 'Normal' : $d['priority'], 'status' => $d['status'], 'activity' => $d['activity'] ?? null, 'notes' => $d['notes'] ?? null, 'created_by' => $request->user()->id, 'created_at' => now(), 'updated_at' => now()]);
+        $id = DB::table('vendor_daily_plans')->insertGetId(['vendor_id' => $vendor, 'component_id' => $component, 'contract_id' => $d['contract_id'] ?? null, 'model' => $d['model'], 'color' => $d['color'], 'plan_date' => $d['plan_date'], 'plan_type' => $d['plan_type'], 'planned_quantity' => $d['planned_quantity'] ?? null, 'priority' => $request->user()->vendor_id !== null ? 'Normal' : $d['priority'], 'status' => $d['status'], 'activity' => $d['activity'] ?? null, 'notes' => $d['notes'] ?? null, 'created_by' => $request->user()->id, 'created_at' => now(), 'updated_at' => now()]);
 
         return response()->json(['ok' => true, 'id' => $id], 201);
     }
@@ -1112,9 +1205,9 @@ class ApiController extends Controller
         if (! in_array($request->user()->role, ['admin', 'planner', 'compound', 'warehouse', 'vendor'], true)) {
             return response()->json(['message' => 'Akun tidak memiliki izin memberi respons.'], 403);
         }
-        if ($request->user()->role === 'vendor' && $request->user()->vendor_id !== $plan->vendor_id) {
+        if ($request->user()->vendor_id !== null && $request->user()->vendor_id !== $plan->vendor_id) {
             return response()->json(['message' => 'Data vendor lain tidak dapat diakses.'], 403);
-        }if ($request->user()->role === 'vendor' && ! $request->user()->vendor_id) {
+        }if ($request->user()->vendor_id !== null && ! $request->user()->vendor_id) {
             return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor.'], 403);
         }
         $priority = DB::table('production_priorities')->where('plan_id', $id)->latest('id')->first();
@@ -1128,13 +1221,13 @@ class ApiController extends Controller
 
     public function planning(Request $request)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $requirementTotals = DB::table('compound_requirements')->whereNotNull('contract_id')->select('contract_id', 'vendor_id', 'component_id', 'model', 'color', DB::raw('SUM(required_kg) as required_kg'))->groupBy('contract_id', 'vendor_id', 'component_id', 'model', 'color')->get()->keyBy(fn ($x) => $x->contract_id.'|'.$x->vendor_id.'|'.$x->component_id.'|'.$x->model.'|'.$x->color);
         $movementTotals = DB::table('compound_movements')->whereNotNull('contract_id')->select('contract_id', 'vendor_id', 'component_id', 'model', 'color', DB::raw("SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg ELSE 0 END) as dispatched"), DB::raw("SUM(CASE WHEN movement_type='receipt' THEN quantity_kg ELSE 0 END) as received"), DB::raw("SUM(CASE WHEN movement_type='return' THEN quantity_kg ELSE 0 END) as returned"))->groupBy('contract_id', 'vendor_id', 'component_id', 'model', 'color')->get()->keyBy(fn ($x) => $x->contract_id.'|'.$x->vendor_id.'|'.$x->component_id.'|'.$x->model.'|'.$x->color);
         $orderQuantities = DB::table('order_sizes')->select('order_id', DB::raw('SUM(original_qty) as original_pairs'), DB::raw('SUM(balance_qty) as balance_pairs'))->groupBy('order_id')->get()->keyBy('order_id');
-        $rows = DB::table('orders')->join('vendors', 'vendors.id', '=', 'orders.vendor_id')->join('components', 'components.id', '=', 'orders.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'orders.contract_id')->where('orders.active', true)->when($request->user()->role === 'vendor', fn ($q) => $q->where('orders.vendor_id', $request->user()->vendor_id))->select('orders.id', 'orders.vendor_id', 'orders.component_id', 'orders.contract_id', 'orders.psheet', 'orders.model', 'orders.component_color as color', 'orders.product_color', 'orders.rp_week', 'orders.psd', 'orders.contract_ref', 'subcontract_contracts.contract_code', 'vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component')->get()->map(function ($o) use ($requirementTotals, $movementTotals, $orderQuantities) {
+        $rows = DB::table('orders')->join('vendors', 'vendors.id', '=', 'orders.vendor_id')->join('components', 'components.id', '=', 'orders.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'orders.contract_id')->where('orders.active', true)->when($request->user()->vendor_id !== null, fn ($q) => $q->where('orders.vendor_id', $request->user()->vendor_id))->select('orders.id', 'orders.vendor_id', 'orders.component_id', 'orders.contract_id', 'orders.psheet', 'orders.model', 'orders.component_color as color', 'orders.product_color', 'orders.rp_week', 'orders.psd', 'orders.contract_ref', 'subcontract_contracts.contract_code', 'vendors.code as vendor_code', 'vendors.name as vendor', 'components.code as component')->get()->map(function ($o) use ($requirementTotals, $movementTotals, $orderQuantities) {
             $qty = $orderQuantities->get($o->id);
             $o->original_pairs = (int) ($qty->original_pairs ?? 0);
             $o->balance_pairs = (int) ($qty->balance_pairs ?? 0);
@@ -1151,14 +1244,14 @@ class ApiController extends Controller
 
             return $o;
         });
-        $plans = DB::table('vendor_daily_plans')->join('vendors', 'vendors.id', '=', 'vendor_daily_plans.vendor_id')->select('vendor_daily_plans.*', 'vendors.code as vendor_code', 'vendors.name as vendor')->whereDate('plan_date', '>=', now()->toDateString())->when($request->user()->role === 'vendor', fn ($q) => $q->where('vendor_daily_plans.vendor_id', $request->user()->vendor_id))->orderBy('plan_date')->get();
+        $plans = DB::table('vendor_daily_plans')->join('vendors', 'vendors.id', '=', 'vendor_daily_plans.vendor_id')->select('vendor_daily_plans.*', 'vendors.code as vendor_code', 'vendors.name as vendor')->whereDate('plan_date', '>=', now()->toDateString())->when($request->user()->vendor_id !== null, fn ($q) => $q->where('vendor_daily_plans.vendor_id', $request->user()->vendor_id))->orderBy('plan_date')->get();
 
         return response()->json(['orders' => $rows, 'plans' => $plans, 'alerts' => ['overdue' => $rows->where('psd_bucket', 'Overdue')->count(), 'due_today' => $rows->where('psd_bucket', 'Due today')->count(), 'due_7_days' => $rows->whereIn('psd_bucket', ['Due tomorrow', 'Due within 3 days', 'Due within 7 days'])->count(), 'without_contract' => $rows->whereNull('contract_code')->count()]]);
     }
 
     public function exportReport(Request $request, string $type)
     {
-        if (! $this->canOperate($request) && $request->user()?->role !== 'vendor') {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
         $format = $request->query('format', 'csv');
@@ -1203,7 +1296,7 @@ class ApiController extends Controller
                 return;
             }$query = $queries[$type];
             $user = request()->user();
-            if ($user?->role === 'vendor') {
+            if ($user?->vendor_id !== null) {
                 if ($type === 'imports') {
                     if ($format === 'csv') {
                         fputcsv($out, ['No data']);
@@ -1310,10 +1403,13 @@ class ApiController extends Controller
             return null;
         }$candidate = strtoupper($m[1]).str_pad($m[2], 3, '0', STR_PAD_LEFT);
         $contract = DB::table('subcontract_contracts')->where('vendor_id', $vendorId)->where('component_id', $componentId)->where('contract_code', $candidate)->value('id');
-        if ($contract) return $contract;
+        if ($contract) {
+            return $contract;
+        }
         $year = preg_match('/\((20\d{2})\)/', $filename, $yearMatch) ? (int) $yearMatch[1] : (int) now()->format('Y');
         $number = (int) $m[2];
         $now = now();
+
         return DB::table('subcontract_contracts')->insertGetId(['vendor_id' => $vendorId, 'component_id' => $componentId, 'contract_code' => $candidate, 'contract_number' => $number, 'contract_year' => $year, 'source_reference' => $candidate, 'status' => 'active', 'created_at' => $now, 'updated_at' => $now]);
     }
 
@@ -1336,7 +1432,7 @@ class ApiController extends Controller
 
     private function canOperate(Request $request): bool
     {
-        return in_array($request->user()?->role, ['admin', 'planner', 'compound', 'warehouse'], true);
+        return in_array($request->user()?->role, ['admin', 'write', 'read', 'planner', 'compound', 'warehouse', 'vendor'], true);
     }
 
     private function rememberCatalog(string $table, ?string $value): void

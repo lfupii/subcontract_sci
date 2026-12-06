@@ -1,6 +1,6 @@
 # Subcontract Production & Compound Management
 
-Local development workspace using a Next.js UI and Laravel API. **The app uses only local SQLite** at `backend/database/database.sqlite`. No production MySQL connection, hosting, or domain is configured.
+Subcontract Production & Compound Management uses a Next.js UI and Laravel API. Local development uses SQLite at `backend/database/database.sqlite`; production deploys through GitHub Actions to cPanel and uses the configured MySQL database.
 
 ## Start locally
 
@@ -27,7 +27,7 @@ npm install
 npm run dev -- --hostname 127.0.0.1 --port 3000
 ```
 
-Open http://127.0.0.1:3000. Local-only development login: `admin@local.test` / `password`. Replace/remove this seed account before any shared or hosted use.
+Open http://127.0.0.1:3000. The local development seeder creates `admin@local.test` / `password`; never use that local account on the hosted site. New signups wait for admin approval before they can view any data. Once approved, admins assign `read`, `write`, or `admin`. Admin accounts are provisioned from the `INITIAL_ADMIN_NAME`, `INITIAL_ADMIN_EMAIL`, and `INITIAL_ADMIN_PASSWORD` deployment secrets; change those GitHub Actions secrets and deploy again if the admin login needs recovery. An admin can assign `read`, `write`, or `admin`, and reset passwords to unlock accounts.
 
 ## Implemented locally
 

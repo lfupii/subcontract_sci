@@ -8,11 +8,6 @@ return new class extends Migration
 {
     public function up(): void
     {
-        Schema::table('users', function (Blueprint $table) {
-            $table->string('role')->default('planner')->after('password');
-            $table->foreignId('vendor_id')->nullable()->constrained()->nullOnDelete();
-        });
-
         Schema::create('vendors', function (Blueprint $table) {
             $table->id();
             $table->string('code')->unique();
@@ -25,6 +20,12 @@ return new class extends Migration
             $table->string('name');
             $table->timestamps();
         });
+
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('role')->default('read')->after('password');
+            $table->foreignId('vendor_id')->nullable()->constrained('vendors')->nullOnDelete();
+        });
+
         Schema::create('vendor_components', function (Blueprint $table) {
             $table->id();
             $table->foreignId('vendor_id')->constrained()->cascadeOnDelete();

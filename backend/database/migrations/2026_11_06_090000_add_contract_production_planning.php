@@ -74,7 +74,7 @@ return new class extends Migration
             $table->string('status')->default('Planned');
             $table->text('activity')->nullable();
             $table->text('notes')->nullable();
-            $table->foreignId('created_by')->nullable()->constrained()->nullOnDelete();
+            $table->foreignId('created_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
             $table->index(['vendor_id', 'plan_date', 'plan_type']);
         });
@@ -86,7 +86,7 @@ return new class extends Migration
             $table->text('reason');
             $table->text('vendor_response')->nullable();
             $table->timestamp('responded_at')->nullable();
-            $table->foreignId('assigned_by')->nullable()->constrained()->nullOnDelete();
+            $table->foreignId('assigned_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
         });
 

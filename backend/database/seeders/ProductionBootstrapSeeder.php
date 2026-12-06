@@ -5,6 +5,7 @@ namespace Database\Seeders;
 use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 
 class ProductionBootstrapSeeder extends Seeder
 {
@@ -40,13 +41,32 @@ class ProductionBootstrapSeeder extends Seeder
 
         $email = trim((string) env('INITIAL_ADMIN_EMAIL'));
         $password = (string) env('INITIAL_ADMIN_PASSWORD');
-        if ($email !== '' && $password !== '' && ! User::query()->exists()) {
-            User::forceCreate([
-                'name' => trim((string) env('INITIAL_ADMIN_NAME', 'Administrator')) ?: 'Administrator',
-                'email' => $email,
-                'role' => 'admin',
-                'password' => $password,
-            ]);
+        if ($email !== '' && $password !== '') {
+            $email = mb_strtolower($email);
+            $name = trim((string) env('INITIAL_ADMIN_NAME', 'Administrator')) ?: 'Administrator';
+            $initialAdmin = User::whereRaw('LOWER(email) = ?', [mb_strtolower($email)])->first();
+            if ($initialAdmin) {
+                $passwordChanged = ! Hash::check($password, $initialAdmin->password);
+                $initialAdmin->forceFill([
+                    'name' => $name,
+                    'role' => 'admin',
+                    'is_active' => true,
+                    'vendor_id' => null,
+                    ...($passwordChanged ? ['password' => $password] : []),
+                ])->save();
+                if ($passwordChanged) {
+                    $initialAdmin->tokens()->delete();
+                }
+            } else {
+                User::forceCreate([
+                    'name' => $name,
+                    'email' => mb_strtolower($email),
+                    'role' => 'admin',
+                    'is_active' => true,
+                    'password' => $password,
+                ]);
+            }
+            DB::table('login_attempts')->where('email', $email)->delete();
         }
     }
 }

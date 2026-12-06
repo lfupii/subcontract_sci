@@ -23,7 +23,50 @@ register_shutdown_function(static function (): void {
 });
 
 try {
-    $appRoot = dirname(__DIR__).'/api-subcont-app';
+    set_time_limit(0);
+
+    $publicRoot = dirname(__DIR__);
+    $appRoot = $publicRoot.'/api-subcont-app';
+    $packageDir = $appRoot.'/.deploy-packages';
+    $runId = '__RUN_ID__';
+    $runAttempt = '__RUN_ATTEMPT__';
+
+    $extractPackage = static function (string $name, string $destination) use ($packageDir, $runId, $runAttempt): void {
+        $archivePath = $packageDir.'/'.$runId.'-'.$runAttempt.'-'.$name.'.zip';
+        if (! is_file($archivePath)) {
+            throw new RuntimeException('Deployment archive is missing: '.$name);
+        }
+
+        $archive = new ZipArchive();
+        if ($archive->open($archivePath) !== true) {
+            throw new RuntimeException('Could not open deployment archive: '.$name);
+        }
+
+        try {
+            for ($index = 0; $index < $archive->numFiles; $index++) {
+                $entry = $archive->getNameIndex($index);
+                if ($entry === false || str_starts_with($entry, '/') || preg_match('~(^|/)\.\.?(/|$)|^[A-Za-z]:~', $entry)) {
+                    throw new RuntimeException('Unsafe path in deployment archive: '.$name);
+                }
+            }
+
+            if (! $archive->extractTo($destination)) {
+                throw new RuntimeException('Could not extract deployment archive: '.$name);
+            }
+        } finally {
+            $archive->close();
+        }
+    };
+
+    $extractPackage('frontend', $publicRoot.'/subcont');
+    $extractPackage('api-app', $appRoot);
+    $extractPackage('api-public', __DIR__);
+
+    foreach (['frontend', 'api-app', 'api-public'] as $name) {
+        @unlink($packageDir.'/'.$runId.'-'.$runAttempt.'-'.$name.'.zip');
+    }
+    @rmdir($packageDir);
+
     require $appRoot.'/vendor/autoload.php';
     $app = require $appRoot.'/bootstrap/app.php';
     $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();

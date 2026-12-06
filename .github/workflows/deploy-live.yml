@@ -157,7 +157,27 @@ jobs:
           token_hash = __import__('hashlib').sha256(os.environ['DEPLOY_MIGRATION_TOKEN'].encode()).hexdigest()
           template = Path('backend/deploy/migrate-once.php.template').read_text(encoding='utf-8')
           script = template.replace('__TOKEN_SHA256__', token_hash)
+          script = script.replace('__RUN_ID__', os.environ['GITHUB_RUN_ID'])
+          script = script.replace('__RUN_ATTEMPT__', os.environ['GITHUB_RUN_ATTEMPT'])
           Path(f"deploy/api-public/setup-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.php").write_text(script, encoding='utf-8')
+          PY
+
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          for name in ('frontend', 'api-app', 'api-public'):
+              source = Path('deploy') / name
+              target = Path('deploy') / f'{name}.zip'
+              with ZipFile(target, 'w', compression=ZIP_DEFLATED, compresslevel=1) as archive:
+                  for path in sorted(source.rglob('*')):
+                      if path.is_symlink():
+                          continue
+                      relative = path.relative_to(source).as_posix()
+                      if path.is_dir():
+                          archive.writestr(relative.rstrip('/') + '/', '')
+                      elif path.is_file():
+                          archive.write(path, relative)
           PY
 
       - name: Install rclone
@@ -165,7 +185,7 @@ jobs:
           curl --fail --silent --show-error --location https://rclone.org/install.sh | sudo bash
           rclone version
 
-      - name: Deploy website and Laravel files over WebDAV HTTPS
+      - name: Upload deployment archives over WebDAV HTTPS
         env:
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
@@ -183,15 +203,13 @@ jobs:
             --non-interactive >/dev/null
 
           rclone lsf cpanel: >/dev/null
-          rclone copy deploy/frontend cpanel:subcont \
-            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
-            --contimeout 20s --timeout 60s --log-level INFO
-          rclone copy deploy/api-app cpanel:api-subcont-app \
-            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
-            --contimeout 20s --timeout 60s --log-level INFO
-          rclone copy deploy/api-public cpanel:api-subcont \
-            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
-            --contimeout 20s --timeout 60s --log-level INFO
+          package_dir="api-subcont-app/.deploy-packages"
+          rclone mkdir "cpanel:$package_dir"
+          for name in frontend api-app api-public; do
+            rclone copyto "deploy/$name.zip" \
+              "cpanel:$package_dir/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$name.zip" \
+              --retries 2 --low-level-retries 3 --contimeout 20s --timeout 10m --log-level INFO
+          done
 
       - name: Run database migrations and bootstrap over HTTPS
         env:

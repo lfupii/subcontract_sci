@@ -36,7 +36,7 @@ Never commit `.env` or place these values directly in a workflow file.
 
 ## First deployment
 
-The workflow uploads all files over HTTPS/WebDAV. It then uploads a uniquely named, token-protected PHP bootstrap file to the API document root. It runs Laravel migrations and the production bootstrap seeder over HTTPS, then deletes itself. No cPanel Terminal or Cron Job is required. The production seeder creates the initial administrator only while the `users` table is empty; it does not seed the local `admin@local.test` account.
+The workflow packages each deploy target into a ZIP archive and uploads the three archives over HTTPS/WebDAV, avoiding thousands of individual WebDAV file operations. A uniquely named, token-protected PHP bootstrap file extracts them into the frontend, private Laravel app, and API document root, runs Laravel migrations and the production bootstrap seeder, then deletes itself and the uploaded archives. The private app directory is denied by Apache. No cPanel Terminal or Cron Job is required. The production seeder creates the initial administrator only while the `users` table is empty; it does not seed the local `admin@local.test` account.
 
 After adding all required secrets, push to `main` or run **Actions → Deploy subcontract app → Run workflow**. Check the API health endpoint at `https://api.subcont.tocpnsutbk.com/api/health` and open the frontend at `https://subcont.tocpnsutbk.com`.
 

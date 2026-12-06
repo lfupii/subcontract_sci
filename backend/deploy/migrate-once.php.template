@@ -18,10 +18,14 @@ if ($providedToken === '' || ! hash_equals($expectedHash, hash('sha256', $provid
     exit;
 }
 
-register_shutdown_function(static function (): void {
-    @unlink(__FILE__);
+$deploymentSucceeded = false;
+register_shutdown_function(static function () use (&$deploymentSucceeded): void {
+    if ($deploymentSucceeded) {
+        @unlink(__FILE__);
+    }
 });
 
+$phase = 'initialize';
 try {
     set_time_limit(0);
 
@@ -58,8 +62,11 @@ try {
         }
     };
 
+    $phase = 'extract_frontend';
     $extractPackage('frontend', $publicRoot.'/subcont');
+    $phase = 'extract_laravel_app';
     $extractPackage('api-app', $appRoot);
+    $phase = 'extract_api_public';
     $extractPackage('api-public', __DIR__);
 
     foreach (['frontend', 'api-app', 'api-public'] as $name) {
@@ -67,17 +74,21 @@ try {
     }
     @rmdir($packageDir);
 
+    $phase = 'laravel_bootstrap';
     require $appRoot.'/vendor/autoload.php';
     $app = require $appRoot.'/bootstrap/app.php';
     $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 
+    $phase = 'database_migrations';
     Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
     $migrationOutput = Illuminate\Support\Facades\Artisan::output();
+    $phase = 'database_seeding';
     Illuminate\Support\Facades\Artisan::call('db:seed', [
         '--class' => Database\Seeders\ProductionBootstrapSeeder::class,
         '--force' => true,
     ]);
 
+    $deploymentSucceeded = true;
     echo json_encode([
         'ok' => true,
         'migrations' => $migrationOutput,
@@ -85,6 +96,11 @@ try {
     ]);
 } catch (Throwable $error) {
     http_response_code(500);
-    error_log('Subcontract one-time deployment bootstrap failed: '.$error->getMessage());
-    echo json_encode(['ok' => false, 'message' => 'Database bootstrap failed. Check the hosting PHP error log.']);
+    error_log('Subcontract deployment failed during '.$phase.': '.$error->getMessage());
+    echo json_encode([
+        'ok' => false,
+        'phase' => $phase,
+        'error_type' => get_class($error),
+        'message' => 'Deployment failed during '.$phase.'. Check the hosting PHP error log for details.',
+    ]);
 }

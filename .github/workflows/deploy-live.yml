@@ -221,7 +221,7 @@ jobs:
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --retry 8 --retry-delay 5 --retry-all-errors \
+          curl --fail-with-body --silent --show-error \
             --request POST \
             --header "X-Deploy-Token: ${DEPLOY_MIGRATION_TOKEN}" \
             "https://api.subcont.tocpnsutbk.com/setup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.php"

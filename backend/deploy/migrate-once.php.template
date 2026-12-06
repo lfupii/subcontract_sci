@@ -97,10 +97,21 @@ try {
 } catch (Throwable $error) {
     http_response_code(500);
     error_log('Subcontract deployment failed during '.$phase.': '.$error->getMessage());
-    echo json_encode([
+    $response = [
         'ok' => false,
         'phase' => $phase,
         'error_type' => get_class($error),
         'message' => 'Deployment failed during '.$phase.'. Check the hosting PHP error log for details.',
-    ]);
+    ];
+
+    if (str_starts_with($phase, 'extract_')) {
+        $response['diagnostics'] = [
+            'php_version' => PHP_VERSION,
+            'zip_extension_loaded' => extension_loaded('zip'),
+            'ziparchive_class_exists' => class_exists(ZipArchive::class),
+            'detail' => $error->getMessage(),
+        ];
+    }
+
+    echo json_encode($response);
 }

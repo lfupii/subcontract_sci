@@ -1,13 +1,14 @@
 # Deploy `subcont.tocpnsutbk.com` on Rumahweb
 
-GitHub Actions builds the Next.js frontend as static files and deploys it over explicit FTPS. Rumahweb presents its FTP certificate under `dempo.iixcp.rumahweb.net`; the workflow allows this hostname alias while retaining TLS encryption. The build runner uses PHP 8.5 to match the hosting PHP version and the resolved Composer dependencies. Laravel's application files and `.env` are uploaded to `public_html/api-subcont-app`, which is denied by Apache; only Laravel's `public` files are placed in the API document root `public_html/api-subcont`.
+GitHub Actions builds the Next.js frontend as static files and deploys it through cPanel Web Disk over HTTPS/WebDAV on port 2078. This uses TLS encryption and avoids FTP passive data ports. The build runner uses PHP 8.5 to match the hosting PHP version and the resolved Composer dependencies. Laravel's application files and `.env` are uploaded to `public_html/api-subcont-app`, which is denied by Apache; only Laravel's `public` files are placed in the API document root `public_html/api-subcont`.
 
 ## Hosting paths
 
 - Frontend document root: `public_html/subcont`
 - API document root: `public_html/api-subcont`
 - Private Laravel application: `public_html/api-subcont-app`
-- FTP account root: `public_html`
+- Web Disk account root: `public_html`
+- Web Disk server: `https://tocpnsutbk.com:2078`
 
 Do not point either subdomain at the main domain's document root, `public_html`.
 
@@ -17,10 +18,9 @@ In the repository, open **Settings → Secrets and variables → Actions** and a
 
 | Secret | Value |
 | --- | --- |
-| `FTP_SERVER` | `ftp.tocpnsutbk.com` |
-| `FTP_USERNAME` | cPanel FTP username for the dedicated deploy account |
-| `FTP_PASSWORD` | Password for that FTP account |
-| `FTP_PORT` | `21` |
+| `WEBDAV_URL` | `https://tocpnsutbk.com:2078` |
+| `WEBDAV_USERNAME` | Full Web Disk username, for example `deploy-webdav@tocpnsutbk.com` |
+| `WEBDAV_PASSWORD` | Password for the dedicated Web Disk account |
 | `DB_HOST` | `localhost` |
 | `DB_PORT` | `3306` |
 | `DB_DATABASE` | Production database name |
@@ -36,7 +36,7 @@ Never commit `.env` or place these values directly in a workflow file.
 
 ## First deployment
 
-The workflow uploads a uniquely named, token-protected PHP bootstrap file to the API document root. It runs Laravel migrations and the production bootstrap seeder over HTTPS, then deletes itself. No cPanel Terminal or Cron Job is required. The production seeder creates the initial administrator only while the `users` table is empty; it does not seed the local `admin@local.test` account.
+The workflow uploads all files over HTTPS/WebDAV. It then uploads a uniquely named, token-protected PHP bootstrap file to the API document root. It runs Laravel migrations and the production bootstrap seeder over HTTPS, then deletes itself. No cPanel Terminal or Cron Job is required. The production seeder creates the initial administrator only while the `users` table is empty; it does not seed the local `admin@local.test` account.
 
 After adding all required secrets, push to `main` or run **Actions → Deploy subcontract app → Run workflow**. Check the API health endpoint at `https://api.subcont.tocpnsutbk.com/api/health` and open the frontend at `https://subcont.tocpnsutbk.com`.
 

@@ -15,12 +15,13 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Check required deployment secrets
         env:
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
-          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
+          WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
           DB_HOST: ${{ secrets.DB_HOST }}
           DB_DATABASE: ${{ secrets.DB_DATABASE }}
           DB_USERNAME: ${{ secrets.DB_USERNAME }}
@@ -32,7 +33,7 @@ jobs:
           INITIAL_ADMIN_PASSWORD: ${{ secrets.INITIAL_ADMIN_PASSWORD }}
         run: |
           missing=0
-          for name in FTP_SERVER FTP_USERNAME FTP_PASSWORD DB_HOST DB_DATABASE DB_USERNAME DB_PASSWORD APP_KEY DEPLOY_MIGRATION_TOKEN INITIAL_ADMIN_NAME INITIAL_ADMIN_EMAIL INITIAL_ADMIN_PASSWORD; do
+          for name in WEBDAV_URL WEBDAV_USERNAME WEBDAV_PASSWORD DB_HOST DB_DATABASE DB_USERNAME DB_PASSWORD APP_KEY DEPLOY_MIGRATION_TOKEN INITIAL_ADMIN_NAME INITIAL_ADMIN_EMAIL INITIAL_ADMIN_PASSWORD; do
             if [ -z "${!name}" ]; then
               echo "Missing required GitHub Actions secret: $name"
               missing=1
@@ -159,48 +160,41 @@ jobs:
           Path(f"deploy/api-public/setup-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.php").write_text(script, encoding='utf-8')
           PY
 
-      - name: Deploy frontend over explicit FTPS
-        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          port: ${{ secrets.FTP_PORT || '21' }}
-          protocol: ftps
-          local-dir: deploy/frontend/
-          server-dir: subcont/
-          security: loose
+      - name: Install rclone
+        run: |
+          curl --fail --silent --show-error --location https://rclone.org/install.sh | sudo bash
+          rclone version
 
-      - name: Deploy private Laravel application over explicit FTPS
-        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          port: ${{ secrets.FTP_PORT || '21' }}
-          protocol: ftps
-          local-dir: deploy/api-app/
-          server-dir: api-subcont-app/
-          security: loose
+      - name: Deploy website and Laravel files over WebDAV HTTPS
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
+          WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'rm -f "$RCLONE_CONFIG"' EXIT
 
-      - name: Deploy Laravel public files over explicit FTPS
-        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          port: ${{ secrets.FTP_PORT || '21' }}
-          protocol: ftps
-          local-dir: deploy/api-public/
-          server-dir: api-subcont/
-          security: loose
+          rclone config create cpanel webdav \
+            url "$WEBDAV_URL" \
+            vendor other \
+            user "$WEBDAV_USERNAME" \
+            pass "$(rclone obscure "$WEBDAV_PASSWORD")" \
+            --non-interactive >/dev/null
+
+          rclone lsf cpanel: >/dev/null
+          rclone copy deploy/frontend cpanel:subcont \
+            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
+            --contimeout 20s --timeout 60s --log-level INFO
+          rclone copy deploy/api-app cpanel:api-subcont-app \
+            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
+            --contimeout 20s --timeout 60s --log-level INFO
+          rclone copy deploy/api-public cpanel:api-subcont \
+            --transfers 2 --checkers 4 --retries 2 --low-level-retries 3 \
+            --contimeout 20s --timeout 60s --log-level INFO
 
       - name: Run database migrations and bootstrap over HTTPS
         env:
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
-          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
           DEPLOY_MIGRATION_TOKEN: ${{ secrets.DEPLOY_MIGRATION_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}

@@ -195,12 +195,28 @@ jobs:
           export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
           trap 'rm -f "$RCLONE_CONFIG"' EXIT
 
-          rclone config create cpanel webdav \
-            url "$WEBDAV_URL" \
-            vendor other \
-            user "$WEBDAV_USERNAME" \
-            pass "$(rclone obscure "$WEBDAV_PASSWORD")" \
-            --non-interactive >/dev/null
+          python3 - <<'PY'
+          import configparser
+          import os
+          import subprocess
+
+          config = configparser.ConfigParser(interpolation=None)
+          config["cpanel"] = {
+              "type": "webdav",
+              "url": os.environ["WEBDAV_URL"],
+              "vendor": "other",
+              "user": os.environ["WEBDAV_USERNAME"],
+              "pass": subprocess.run(
+                  ["rclone", "obscure", os.environ["WEBDAV_PASSWORD"]],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout.strip(),
+          }
+          with open(os.environ["RCLONE_CONFIG"], "w", encoding="utf-8") as stream:
+              config.write(stream)
+          os.chmod(os.environ["RCLONE_CONFIG"], 0o600)
+          PY
 
           rclone lsf cpanel: >/dev/null
           package_dir="api-subcont-app/.deploy-packages"

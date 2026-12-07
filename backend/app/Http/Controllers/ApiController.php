@@ -64,6 +64,9 @@ class ApiController extends Controller
         if (! $user->is_active) {
             return response()->json(['message' => 'Akun menunggu persetujuan admin sebelum dapat mengakses data.'], 403);
         }
+        if ($user->role === 'vendor' && $user->vendor_id === null) {
+            return response()->json(['message' => 'Akun vendor belum ditautkan ke master vendor. Hubungi admin.'], 403);
+        }
 
         return response()->json(['token' => $user->createToken('browser-session')->plainTextToken, 'user' => ['name' => $user->name, 'email' => $user->email, 'role' => $user->role]]);
     }
@@ -508,7 +511,7 @@ class ApiController extends Controller
         }
         $parsed = json_decode(implode("\n", $output), true);
         $text = is_array($parsed) ? (string) ($parsed['text'] ?? '') : '';
-        preg_match('/\\b(?:LOT(?:\\s*NO\\.?)?|BATCH)\\s*[:#-]?\\s*([A-Z0-9][A-Z0-9-]{3,})\\b/i', $text, $lot);
+        preg_match('/\\b(?:PROD\\s*NO\\.?|LOT(?:\\s*NO\\.?)?|BATCH)\\s*[:#-]?\\s*([A-Z0-9][A-Z0-9-]{3,})\\b/i', $text, $lot);
 
         return response()->json(['ocr_text' => $text, 'lot_number' => $lot[1] ?? '', 'lines' => $parsed['lines'] ?? []]);
     }
@@ -1179,9 +1182,10 @@ class ApiController extends Controller
             return response()->json(['message' => 'Hanya admin dapat membuat akun.'], 403);
         }
         $request->merge(['email' => mb_strtolower(trim((string) $request->input('email')))]);
-        $d = $request->validate(['name' => 'required|string|max:150', 'email' => 'required|email|max:190|unique:users,email', 'password' => 'required|string|min:10|max:100', 'role' => 'required|in:admin,write,read']);
-        $id = DB::table('users')->insertGetId(['name' => $d['name'], 'email' => mb_strtolower(trim($d['email'])), 'password' => Hash::make($d['password']), 'role' => $d['role'], 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
-        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.created', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['email' => $d['email'], 'role' => $d['role']]), 'created_at' => now(), 'updated_at' => now()]);
+        $d = $request->validate(['name' => 'required|string|max:150', 'email' => 'required|email|max:190|unique:users,email', 'password' => 'required|string|min:10|max:100', 'role' => 'required|in:admin,write,read,vendor', 'vendor_id' => 'required_if:role,vendor|nullable|integer|exists:vendors,id']);
+        $vendorId = $d['role'] === 'vendor' ? (int) $d['vendor_id'] : null;
+        $id = DB::table('users')->insertGetId(['name' => $d['name'], 'email' => mb_strtolower(trim($d['email'])), 'password' => Hash::make($d['password']), 'role' => $d['role'], 'vendor_id' => $vendorId, 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.created', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['email' => $d['email'], 'role' => $d['role'], 'vendor_id' => $vendorId]), 'created_at' => now(), 'updated_at' => now()]);
 
         return response()->json(['ok' => true, 'id' => $id], 201);
     }
@@ -1191,13 +1195,14 @@ class ApiController extends Controller
         if ($request->user()?->role !== 'admin') {
             return response()->json(['message' => 'Hanya admin dapat mengubah peran akun.'], 403);
         }
-        $data = $request->validate(['role' => 'required|in:admin,write,read']);
+        $data = $request->validate(['role' => 'required|in:admin,write,read,vendor', 'vendor_id' => 'required_if:role,vendor|nullable|integer|exists:vendors,id']);
         $target = User::findOrFail($id);
         if ($target->role === 'admin' && $data['role'] !== 'admin' && User::where('role', 'admin')->count() <= 1) {
             return response()->json(['message' => 'Admin terakhir tidak dapat diturunkan perannya.'], 422);
         }
-        $target->forceFill(['role' => $data['role'], 'is_active' => true, 'vendor_id' => $data['role'] === 'admin' ? null : $target->vendor_id])->save();
-        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.role_updated', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['role' => $data['role']]), 'created_at' => now(), 'updated_at' => now()]);
+        $vendorId = $data['role'] === 'vendor' ? (int) $data['vendor_id'] : null;
+        $target->forceFill(['role' => $data['role'], 'is_active' => true, 'vendor_id' => $vendorId])->save();
+        DB::table('audit_logs')->insert(['user_id' => $request->user()->id, 'action' => 'user.role_updated', 'entity_type' => 'user', 'entity_id' => $id, 'details' => json_encode(['role' => $data['role'], 'vendor_id' => $vendorId]), 'created_at' => now(), 'updated_at' => now()]);
 
         return response()->json(['ok' => true]);
     }

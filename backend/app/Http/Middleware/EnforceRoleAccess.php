@@ -40,6 +40,7 @@ class EnforceRoleAccess
                 'api/reference',
                 'api/contracts',
                 'api/production',
+                'api/production-options',
                 'api/production-plans',
             ], true)) {
                 return $next($request);

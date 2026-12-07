@@ -14,6 +14,8 @@ Route::middleware(['auth:sanctum', 'role.access'])->group(function () {
     Route::get('/orders/{id}/versions', [ApiController::class, 'orderVersions']);
     Route::get('/imports', [ApiController::class, 'imports']);
     Route::get('/movements', [ApiController::class, 'movements']);
+    Route::put('/movements/{id}', [ApiController::class, 'updateCompoundMovement']);
+    Route::delete('/movements/{id}', [ApiController::class, 'deleteCompoundMovement']);
     Route::get('/compound-requirements', [ApiController::class, 'requirements']);
     Route::post('/compound-deliveries/ocr', [ApiController::class, 'compoundOcr']);
     Route::post('/compound-deliveries', [ApiController::class, 'recordCompoundDelivery']);
@@ -33,6 +35,7 @@ Route::middleware(['auth:sanctum', 'role.access'])->group(function () {
     Route::patch('/users/{id}', [ApiController::class, 'updateUserRole']);
     Route::post('/users/{id}/password', [ApiController::class, 'resetUserPassword']);
     Route::get('/production', [ApiController::class, 'production']);
+    Route::get('/production-options', [ApiController::class, 'productionOptions']);
     Route::post('/production', [ApiController::class, 'saveProduction']);
     Route::get('/production-plans', [ApiController::class, 'productionPlans']);
     Route::post('/production-plans', [ApiController::class, 'saveProductionPlan']);

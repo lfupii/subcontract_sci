@@ -1115,6 +1115,147 @@ class ApiController extends Controller
         return response()->json(['ok' => true, 'movement_id' => $id], 201);
     }
 
+    public function updateCompoundMovement(Request $request, int $id)
+    {
+        if ($request->user()?->role !== 'admin') {
+            return response()->json(['message' => 'Hanya admin dapat mengubah transaksi pengiriman compound.'], 403);
+        }
+
+        $movement = DB::table('compound_movements')->where('id', $id)->where('movement_type', 'dispatch')->first();
+        if (! $movement) {
+            return response()->json(['message' => 'Transaksi pengiriman tidak ditemukan.'], 404);
+        }
+
+        $data = $request->validate([
+            'movement_date' => 'required|date',
+            'tooling' => 'nullable|string|max:100',
+            'formula' => 'nullable|string|max:100',
+            'model' => 'nullable|string|max:200',
+            'color' => 'nullable|string|max:200',
+            'quantity_kg' => 'required|numeric|gt:0|max:999999',
+            'bag_count' => 'nullable|integer|min:0|max:99999',
+            'additional_kg' => 'nullable|numeric|min:0|max:999999',
+            'lot_number' => 'nullable|string|max:120',
+            'notes' => 'nullable|string|max:2000',
+        ]);
+
+        if (($data['formula'] ?? null) !== $movement->formula && ! empty($data['formula']) && ! DB::table('compound_formulas')->where('normalized_code', mb_strtolower(trim($data['formula'])))->where('active', true)->exists()) {
+            throw ValidationException::withMessages(['formula' => 'Formula belum ada di master data compound.']);
+        }
+        if (($data['color'] ?? null) !== $movement->color && ! empty($data['color']) && ! DB::table('compound_colors')->where('normalized_name', mb_strtolower(trim($data['color'])))->where('active', true)->exists()) {
+            throw ValidationException::withMessages(['color' => 'Warna belum ada di master data compound.']);
+        }
+
+        $quantity = (float) $data['quantity_kg'];
+        $bagCount = array_key_exists('bag_count', $data) ? $data['bag_count'] : $movement->bag_count;
+        $additionalKg = (float) ($data['additional_kg'] ?? $movement->additional_kg ?? 0);
+        if ($bagCount !== null) {
+            $quantity = ((int) $bagCount * 25) + $additionalKg;
+        }
+        if ($quantity <= 0) {
+            throw ValidationException::withMessages(['quantity_kg' => 'Jumlah pengiriman harus lebih dari 0 kg.']);
+        }
+
+        $identity = [
+            'tooling' => $data['tooling'] ?? null,
+            'formula' => $data['formula'] ?? null,
+            'model' => $data['model'] ?? null,
+            'color' => $data['color'] ?? null,
+        ];
+        $identityChanged = false;
+        foreach ($identity as $column => $value) {
+            if (($movement->{$column} ?? null) !== $value) {
+                $identityChanged = true;
+                break;
+            }
+        }
+
+        $requirementId = $movement->compound_requirement_id;
+        if ($identityChanged) {
+            $requirementQuery = DB::table('compound_requirements')
+                ->where('vendor_id', $movement->vendor_id)
+                ->where('component_id', $movement->component_id)
+                ->where('contract_id', $movement->contract_id);
+            foreach ($identity as $column => $value) {
+                $requirementQuery->where($column, $value);
+            }
+            $requirementId = $requirementQuery->value('id');
+            if ($movement->compound_requirement_id !== null && $requirementId === null) {
+                throw ValidationException::withMessages(['model' => 'Perubahan tooling/formula/model/warna harus cocok dengan baris kebutuhan compound.']);
+            }
+        }
+
+        if ($requirementId !== null) {
+            $requirement = DB::table('compound_requirements')->where('id', $requirementId)->first();
+            $sentByOtherMovements = (float) DB::table('compound_movements')
+                ->where('compound_requirement_id', $requirementId)
+                ->where('id', '!=', $id)
+                ->selectRaw("COALESCE(SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg WHEN movement_type='return' THEN -quantity_kg ELSE 0 END), 0) as amount")
+                ->value('amount');
+            $remainingForThisMovement = max(0, (float) $requirement->required_kg - $sentByOtherMovements);
+            if ($quantity > $remainingForThisMovement + 0.0001) {
+                throw ValidationException::withMessages(['quantity_kg' => 'Jumlah pengiriman melebihi sisa kebutuhan '.number_format($remainingForThisMovement, 3).' kg.']);
+            }
+        }
+
+        DB::transaction(function () use ($data, $identity, $movement, $id, $requirementId, $quantity, $bagCount, $additionalKg, $request): void {
+            DB::table('compound_movements')->where('id', $id)->update([
+                ...$identity,
+                'compound_requirement_id' => $requirementId,
+                'quantity_kg' => $quantity,
+                'movement_date' => $data['movement_date'],
+                'bag_count' => $bagCount,
+                'additional_kg' => $additionalKg,
+                'reference' => $data['lot_number'] ?? null,
+                'lot_number' => $data['lot_number'] ?? null,
+                'notes' => $data['notes'] ?? null,
+                'updated_at' => now(),
+            ]);
+            DB::table('audit_logs')->insert([
+                'user_id' => $request->user()->id,
+                'action' => 'compound.delivery_updated',
+                'entity_type' => 'compound_movement',
+                'entity_id' => $id,
+                'details' => json_encode(['before' => ['quantity_kg' => $movement->quantity_kg, 'movement_date' => $movement->movement_date], 'after' => ['quantity_kg' => $quantity, 'movement_date' => $data['movement_date']]]),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        });
+
+        return response()->json(['ok' => true, 'quantity_kg' => $quantity]);
+    }
+
+    public function deleteCompoundMovement(Request $request, int $id)
+    {
+        if ($request->user()?->role !== 'admin') {
+            return response()->json(['message' => 'Hanya admin dapat menghapus transaksi pengiriman compound.'], 403);
+        }
+
+        $movement = DB::table('compound_movements')->where('id', $id)->where('movement_type', 'dispatch')->first();
+        if (! $movement) {
+            return response()->json(['message' => 'Transaksi pengiriman tidak ditemukan.'], 404);
+        }
+
+        DB::transaction(function () use ($movement, $id, $request): void {
+            DB::table('audit_logs')->insert([
+                'user_id' => $request->user()->id,
+                'action' => 'compound.delivery_deleted',
+                'entity_type' => 'compound_movement',
+                'entity_id' => $id,
+                'details' => json_encode(['quantity_kg' => $movement->quantity_kg, 'movement_date' => $movement->movement_date, 'lot_number' => $movement->lot_number]),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            DB::table('compound_movements')->where('id', $id)->delete();
+        });
+
+        if ($movement->evidence_path) {
+            Storage::disk('local')->delete($movement->evidence_path);
+        }
+
+        return response()->json(['ok' => true]);
+    }
+
     public function contracts(Request $request)
     {
         if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
@@ -1239,7 +1380,27 @@ class ApiController extends Controller
             $q->where('vendor_production_records.vendor_id', $request->user()->vendor_id);
         }
 
-        return response()->json($q->orderByDesc('vendor_production_records.updated_at')->paginate(30));
+        return response()->json(['data' => $q->orderBy('vendor_production_records.line_number')->get()]);
+    }
+
+    public function productionOptions(Request $request)
+    {
+        if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
+        }
+
+        $options = DB::table('compound_movements')
+            ->join('vendors', 'vendors.id', '=', 'compound_movements.vendor_id')
+            ->join('components', 'components.id', '=', 'compound_movements.component_id')
+            ->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_movements.contract_id')
+            ->where('compound_movements.movement_type', 'dispatch')
+            ->select('vendors.code as vendor_code', 'components.code as component_code', 'compound_movements.contract_id', 'subcontract_contracts.contract_code', 'compound_movements.tooling', 'compound_movements.model', 'compound_movements.color')
+            ->when($request->user()->vendor_id !== null, fn ($query) => $query->where('compound_movements.vendor_id', $request->user()->vendor_id))
+            ->distinct()
+            ->orderBy('vendors.code')->orderBy('components.code')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_movements.tooling')->orderBy('compound_movements.color')
+            ->get();
+
+        return response()->json($options);
     }
 
     public function saveProduction(Request $request)
@@ -1247,7 +1408,7 @@ class ApiController extends Controller
         if (! $this->canOperate($request) && $request->user()?->vendor_id === null) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
-        $d = $request->validate(['id' => 'nullable|integer|exists:vendor_production_records,id', 'vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_id' => 'nullable|integer|exists:subcontract_contracts,id', 'model' => 'required|string|max:200', 'color' => 'required|string|max:200', 'status' => 'required|in:Waiting,Preparing,Production,Completed,Hold', 'planned_quantity' => 'nullable|integer|min:0', 'actual_quantity' => 'nullable|integer|min:0', 'production_start_date' => 'nullable|date', 'expected_completion_date' => 'nullable|date', 'notes' => 'nullable|string|max:2000']);
+        $d = $request->validate(['id' => 'nullable|integer|exists:vendor_production_records,id', 'line_number' => 'required|integer|min:1|max:999', 'vendor_code' => 'required|exists:vendors,code', 'component_code' => 'required|exists:components,code', 'contract_id' => 'nullable|integer|exists:subcontract_contracts,id', 'model' => 'required|string|max:200', 'tooling' => 'nullable|string|max:100', 'color' => 'required|string|max:200', 'status' => 'required|in:Waiting,Preparing,Production,Completed,Hold', 'planned_quantity' => 'nullable|integer|min:0', 'actual_quantity' => 'nullable|integer|min:0', 'production_start_date' => 'nullable|date', 'expected_completion_date' => 'nullable|date', 'notes' => 'nullable|string|max:2000']);
         $vendor = DB::table('vendors')->where('code', $d['vendor_code'])->value('id');
         $component = DB::table('components')->where('code', $d['component_code'])->value('id');
         if ($request->user()->vendor_id !== null && $request->user()->vendor_id !== $vendor) {
@@ -1259,14 +1420,18 @@ class ApiController extends Controller
         if (! empty($d['contract_id']) && ! DB::table('subcontract_contracts')->where('id', $d['contract_id'])->where('vendor_id', $vendor)->where('component_id', $component)->exists()) {
             return response()->json(['message' => 'Kontrak tidak cocok dengan vendor/component.'], 422);
         }
+        $sentCompound = DB::table('compound_movements')->where('vendor_id', $vendor)->where('component_id', $component)->where('contract_id', $d['contract_id'] ?? null)->where('movement_type', 'dispatch')->where('model', $d['model'])->where('color', $d['color'])->where('tooling', $d['tooling'] ?? null)->exists();
+        if (! $sentCompound) {
+            return response()->json(['message' => 'Tooling, model, dan warna harus berasal dari compound yang sudah dikirim untuk vendor, component, dan KK ini.'], 422);
+        }
         $old = empty($d['id']) ? null : DB::table('vendor_production_records')->where('id', $d['id'])->first();
-        if ($old && ($old->vendor_id !== $vendor || $old->component_id !== $component)) {
-            return response()->json(['message' => 'Vendor/component record tidak dapat diubah.'], 422);
+        if ($old && $old->vendor_id !== $vendor) {
+            return response()->json(['message' => 'Vendor pada production line tidak dapat diubah.'], 422);
         }
-        if (! $old && $d['status'] !== 'Completed' && DB::table('vendor_production_records')->where('vendor_id', $vendor)->where('component_id', $component)->where('contract_id', $d['contract_id'] ?? null)->where('model', $d['model'])->where('color', $d['color'])->where('status', '!=', 'Completed')->exists()) {
-            return response()->json(['message' => 'Masih ada record produksi aktif untuk model/color/kontrak tersebut.'], 422);
+        if (! $old && DB::table('vendor_production_records')->where('vendor_id', $vendor)->where('line_number', $d['line_number'])->exists()) {
+            return response()->json(['message' => 'Line tersebut sudah ada. Perbarui record line yang sudah tersedia.'], 422);
         }
-        $payload = ['vendor_id' => $vendor, 'component_id' => $component, 'contract_id' => $d['contract_id'] ?? null, 'model' => $d['model'], 'color' => $d['color'], 'status' => $d['status'], 'planned_quantity' => $d['planned_quantity'] ?? null, 'actual_quantity' => $d['actual_quantity'] ?? null, 'production_start_date' => $d['production_start_date'] ?? null, 'expected_completion_date' => $d['expected_completion_date'] ?? null, 'notes' => $d['notes'] ?? null, 'updated_by' => $request->user()->id, 'updated_at' => now()];
+        $payload = ['vendor_id' => $vendor, 'component_id' => $component, 'line_number' => $d['line_number'], 'contract_id' => $d['contract_id'] ?? null, 'model' => $d['model'], 'tooling' => $d['tooling'] ?? null, 'color' => $d['color'], 'status' => $d['status'], 'planned_quantity' => $d['planned_quantity'] ?? null, 'actual_quantity' => $d['actual_quantity'] ?? null, 'production_start_date' => $d['production_start_date'] ?? null, 'expected_completion_date' => $d['expected_completion_date'] ?? null, 'notes' => $d['notes'] ?? null, 'updated_by' => $request->user()->id, 'updated_at' => now()];
         $id = DB::transaction(function () use ($payload, $old, $request) {
             if ($old) {
                 DB::table('vendor_production_records')->where('id', $old->id)->update($payload);

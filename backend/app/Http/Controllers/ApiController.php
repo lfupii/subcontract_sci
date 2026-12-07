@@ -458,7 +458,12 @@ class ApiController extends Controller
         }
         $q->whereRaw('COALESCE(compound_requirements.required_kg, 0) > (SELECT COALESCE(SUM(CASE WHEN cm.movement_type = \'dispatch\' THEN cm.quantity_kg WHEN cm.movement_type = \'return\' THEN -cm.quantity_kg ELSE 0 END), 0) FROM compound_movements cm WHERE cm.compound_requirement_id = compound_requirements.id)');
 
-        return response()->json($q->orderBy('vendors.name')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_requirements.model')->orderBy('compound_requirements.color')->paginate(100));
+        $perPage = (int) $request->query('per_page', 10);
+        if (! in_array($perPage, [10, 15, 20, 30, 50], true)) {
+            $perPage = 10;
+        }
+
+        return response()->json($q->orderBy('vendors.name')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_requirements.model')->orderBy('compound_requirements.color')->paginate($perPage));
     }
 
     public function compoundOcr(Request $request)

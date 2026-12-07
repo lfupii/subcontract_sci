@@ -735,7 +735,7 @@ class ApiController extends Controller
         }
         $sheet->setAutoFilter("A3:{$lastColumn}{$lastDataRow}");
         $sheet->freezePane('O4');
-        $sheet->getSheetView()->setShowGridLines(false);
+        $sheet->setShowGridlines(false);
         $sheet->getPageSetup()->setOrientation(\PhpOffice\PhpSpreadsheet\Worksheet\PageSetup::ORIENTATION_LANDSCAPE);
         $sheet->getPageSetup()->setFitToWidth(1)->setFitToHeight(0);
         $sheet->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 3);

@@ -592,24 +592,129 @@ class ApiController extends Controller
         abort_unless(in_array($status, ['pending', 'sent'], true), 422);
         $query = DB::table('compound_requirements')->join('vendors', 'vendors.id', '=', 'compound_requirements.vendor_id')->join('components', 'components.id', '=', 'compound_requirements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_requirements.contract_id')->select('vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code', 'compound_requirements.tooling', 'compound_requirements.formula', 'compound_requirements.model', 'compound_requirements.color', 'compound_requirements.pairs', 'compound_requirements.required_kg', 'compound_requirements.source_row', 'compound_requirements.id');
         $rows = $query->orderBy('vendors.name')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_requirements.model')->get();
-        $book = new Spreadsheet;
-        $sheet = $book->getActiveSheet();
-        $sheet->setTitle($status === 'sent' ? 'Sudah Dikirim' : 'Belum Dikirim');
-        $headers = ['Vendor', 'Component', 'Kontrak', 'Tooling', 'Formula', 'Model', 'Warna', 'Pairs', 'Kebutuhan KG', 'Terkirim KG', 'Sisa KG', 'Baris PRINT'];
-        $sheet->fromArray($headers, null, 'A1');
-        $line = 2;
+        $movementRows = DB::table('compound_movements')
+            ->whereNotNull('compound_requirement_id')
+            ->whereIn('movement_type', ['dispatch', 'return'])
+            ->selectRaw("compound_requirement_id, movement_date, SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg ELSE -quantity_kg END) as net_kg")
+            ->groupBy('compound_requirement_id', 'movement_date')
+            ->orderBy('movement_date')
+            ->get();
+        $movementByRequirement = [];
+        $sentByRequirement = [];
+        foreach ($movementRows as $movement) {
+            $requirementId = (int) $movement->compound_requirement_id;
+            $date = (string) $movement->movement_date;
+            $netKg = (float) $movement->net_kg;
+            $movementByRequirement[$requirementId][$date] = $netKg;
+            $sentByRequirement[$requirementId] = ($sentByRequirement[$requirementId] ?? 0) + $netKg;
+        }
+        $includedRows = [];
+        $dateSet = [];
         foreach ($rows as $row) {
-            $sent = (float) DB::table('compound_movements')->where('compound_requirement_id', $row->id)->selectRaw("COALESCE(SUM(CASE WHEN movement_type='dispatch' THEN quantity_kg WHEN movement_type='return' THEN -quantity_kg ELSE 0 END),0) as amount")->value('amount');
+            $sent = (float) ($sentByRequirement[(int) $row->id] ?? 0);
             $remaining = max(0, (float) $row->required_kg - $sent);
             if (($status === 'pending' && $remaining <= 0) || ($status === 'sent' && $sent <= 0)) {
                 continue;
             }
-            $sheet->fromArray([$row->vendor, $row->component, $row->contract_code, $row->tooling, $row->formula, $row->model, $row->color, $row->pairs, $row->required_kg, $sent, $remaining, $row->source_row], null, 'A'.$line++);
+            $includedRows[] = $row;
+            foreach (array_keys($movementByRequirement[(int) $row->id] ?? []) as $date) {
+                $dateSet[$date] = true;
+            }
         }
-        $sheet->getStyle('A1:L1')->getFont()->setBold(true);
-        foreach (range('A', 'L') as $column) {
-            $sheet->getColumnDimension($column)->setAutoSize(true);
+        $movementDates = array_keys($dateSet);
+        sort($movementDates);
+        $lotsByRequirement = [];
+        foreach (DB::table('compound_movements')->whereNotNull('compound_requirement_id')->whereNotNull('lot_number')->where('lot_number', '<>', '')->distinct()->get(['compound_requirement_id', 'lot_number']) as $lot) {
+            $lotsByRequirement[(int) $lot->compound_requirement_id][] = $lot->lot_number;
         }
+        $book = new Spreadsheet;
+        $sheet = $book->getActiveSheet();
+        $sheet->setTitle($status === 'sent' ? 'Sudah Dikirim' : 'Belum Dikirim');
+        $headers = ['TOOLING', 'FORMULA MATERIAL', 'MODEL NAME', 'COLOR', 'QTY (PRS)', 'NEED ACT (KG)', 'OUT WH (KG)', 'BALANCE (KG)', 'CONTRACT', 'LOT NUMBER', 'STATUS MTL', 'VENDOR', 'COMPONENT', 'PRINT ROW'];
+        $firstDateColumn = count($headers) + 1;
+        foreach ($movementDates as $i => $date) {
+            $column = Coordinate::stringFromColumnIndex($firstDateColumn + $i);
+            $headers[] = \PhpOffice\PhpSpreadsheet\Shared\Date::PHPToExcel(new \DateTimeImmutable($date));
+            $sheet->setCellValue($column.'2', (int) (new \DateTimeImmutable($date))->format('W'));
+        }
+        $lastColumn = Coordinate::stringFromColumnIndex(count($headers));
+        $sheet->mergeCells("A1:{$lastColumn}1");
+        $sheet->setCellValue('A1', 'PT SHOETOWN FOOTWEAR INDUSTRIAL');
+        $sheet->mergeCells('A2:N2');
+        $sheet->setCellValue('A2', 'COMPOUND TRACKING · '.($status === 'sent' ? 'SUDAH DIKIRIM' : 'BELUM DIKIRIM').' · ALL VENDORS');
+        $sheet->fromArray($headers, null, 'A3');
+        $line = 4;
+        foreach ($includedRows as $row) {
+            $sent = (float) ($sentByRequirement[(int) $row->id] ?? 0);
+            $remaining = max(0, (float) $row->required_kg - $sent);
+            $lots = array_values(array_unique($lotsByRequirement[(int) $row->id] ?? []));
+            $values = [$row->tooling, $row->formula, $row->model, $row->color, $row->pairs, $row->required_kg, $sent, $remaining, $row->contract_code, implode(', ', $lots), $remaining > 0 ? 'PENDING' : 'SENT', $row->vendor, $row->component, $row->source_row];
+            foreach ($movementDates as $date) {
+                $values[] = $movementByRequirement[(int) $row->id][$date] ?? null;
+            }
+            $sheet->fromArray($values, null, 'A'.$line);
+            $line++;
+        }
+        $lastDataRow = max(3, $line - 1);
+        $sheet->getStyle("A1:{$lastColumn}1")->applyFromArray([
+            'font' => ['bold' => true, 'size' => 16, 'color' => ['rgb' => 'FFFFFF']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '17365D']],
+            'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
+        ]);
+        $sheet->getStyle('A2:N2')->applyFromArray([
+            'font' => ['bold' => true, 'size' => 10, 'color' => ['rgb' => '1F3864']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'D9E2F3']],
+            'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
+        ]);
+        if ($movementDates !== []) {
+            $sheet->getStyle(Coordinate::stringFromColumnIndex($firstDateColumn).'2:'.$lastColumn.'2')->applyFromArray([
+                'font' => ['bold' => true, 'size' => 9, 'color' => ['rgb' => '1F3864']],
+                'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'D9E2F3']],
+                'alignment' => ['horizontal' => \PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER, 'vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
+            ]);
+        }
+        $sheet->getStyle("A3:{$lastColumn}3")->applyFromArray([
+            'font' => ['bold' => true, 'size' => 9, 'color' => ['rgb' => 'FFFFFF']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '4472C4']],
+            'alignment' => ['horizontal' => \PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER, 'vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER, 'wrapText' => true],
+        ]);
+        $sheet->getStyle("A3:{$lastColumn}{$lastDataRow}")->applyFromArray([
+            'borders' => ['allBorders' => ['borderStyle' => \PhpOffice\PhpSpreadsheet\Style\Border::BORDER_THIN, 'color' => ['rgb' => 'A6A6A6']]],
+        ]);
+        if ($lastDataRow >= 4) {
+            $sheet->getStyle("E4:E{$lastDataRow}")->getNumberFormat()->setFormatCode('#,##0;[Red]-#,##0;"–"');
+            $sheet->getStyle("F4:H{$lastDataRow}")->getNumberFormat()->setFormatCode('#,##0.000;[Red]-#,##0.000;"–"');
+            if ($movementDates !== []) {
+                $sheet->getStyle(Coordinate::stringFromColumnIndex($firstDateColumn).'4:'.$lastColumn.$lastDataRow)->getNumberFormat()->setFormatCode('#,##0.000;[Red]-#,##0.000;"–"');
+            }
+            for ($rowNumber = 4; $rowNumber <= $lastDataRow; $rowNumber++) {
+                if ($rowNumber % 2 === 0) {
+                    $sheet->getStyle("A{$rowNumber}:{$lastColumn}{$rowNumber}")->getFill()->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)->getStartColor()->setRGB('F3F6FA');
+                }
+            }
+            $sheet->getStyle("H4:H{$lastDataRow}")->getFont()->setBold(true);
+            $sheet->getStyle("K4:K{$lastDataRow}")->getFont()->getColor()->setRGB('C65911');
+        }
+        $widths = [14, 17, 27, 22, 12, 15, 15, 15, 16, 22, 15, 17, 12, 10];
+        foreach ($widths as $index => $width) {
+            $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($index + 1))->setWidth($width);
+        }
+        foreach ($movementDates as $i => $_date) {
+            $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($firstDateColumn + $i))->setWidth(8);
+        }
+        foreach (range(1, $lastDataRow) as $rowNumber) {
+            $sheet->getRowDimension($rowNumber)->setRowHeight($rowNumber === 1 ? 28 : ($rowNumber === 3 ? 38 : 21));
+        }
+        if ($movementDates !== []) {
+            $sheet->getStyle("O3:{$lastColumn}3")->getNumberFormat()->setFormatCode('dd/mm');
+        }
+        $sheet->setAutoFilter("A3:{$lastColumn}{$lastDataRow}");
+        $sheet->freezePane('O4');
+        $sheet->getSheetView()->setShowGridLines(false);
+        $sheet->getPageSetup()->setOrientation(\PhpOffice\PhpSpreadsheet\Worksheet\PageSetup::ORIENTATION_LANDSCAPE);
+        $sheet->getPageSetup()->setFitToWidth(1)->setFitToHeight(0);
+        $sheet->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 3);
+        $sheet->getPageMargins()->setTop(0.35)->setBottom(0.35)->setLeft(0.25)->setRight(0.25);
         $filename = 'Compound_'.($status === 'sent' ? 'Sudah_Dikirim' : 'Belum_Dikirim').'_'.now()->format('Ymd_His').'.xlsx';
         $path = storage_path('app/exports/'.$filename);
         if (! is_dir(dirname($path))) {

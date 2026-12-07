@@ -741,11 +741,18 @@ class ApiController extends Controller
         $sheet->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 3);
         $sheet->getPageMargins()->setTop(0.35)->setBottom(0.35)->setLeft(0.25)->setRight(0.25);
         $filename = 'Compound_'.$vendorCode.'_'.($status === 'sent' ? 'Sudah_Dikirim' : 'Belum_Dikirim').'_'.now()->format('Ymd_His').'.xlsx';
-        $path = storage_path('app/exports/'.$filename);
-        if (! is_dir(dirname($path))) {
-            mkdir(dirname($path), 0775, true);
+        $path = tempnam(sys_get_temp_dir(), 'compound-plan-');
+        if ($path === false) {
+            return response()->json(['message' => 'Hosting gagal menyiapkan file sementara untuk ekspor.'], 500);
         }
-        (new Xlsx($book))->save($path);
+        try {
+            (new Xlsx($book))->save($path);
+        } catch (Throwable $exception) {
+            @unlink($path);
+            report($exception);
+
+            return response()->json(['message' => 'Hosting gagal membuat file Excel. Periksa PHP Zip dan izin folder sementara.'], 500);
+        }
 
         return response()->download($path, $filename)->deleteFileAfterSend(true);
     }

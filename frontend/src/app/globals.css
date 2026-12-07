@@ -95,3 +95,7 @@
   .kpi-card>strong{font-size:18px;overflow-wrap:anywhere}
   .sidebar nav.mobile-nav-open{grid-template-columns:1fr}
 }
+.compound-export-vendor{display:flex;align-items:center;gap:8px;color:#66748c;font-size:12px;font-weight:650}
+.compound-export-vendor select{min-width:155px;min-height:40px;border:1px solid #d8e1ef;border-radius:9px;background:#fff;padding:8px 10px;color:#31558f;font:inherit}
+@media(max-width:850px){.compound-export-actions{align-items:center}.compound-export-vendor{width:100%;justify-content:space-between}.compound-export-vendor select{flex:1;max-width:260px}}
+@media(max-width:560px){.compound-export-actions .secondary-button{flex:1;white-space:normal}}

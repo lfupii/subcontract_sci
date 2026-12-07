@@ -148,7 +148,7 @@ class ApiController extends Controller
             });
         }
 
-        return response()->json(['kpis' => ['psheets' => $psheets, 'orders' => $orders, 'models' => $models, 'colors' => $colors, 'total_pairs' => (int) ($quantities->total_pairs ?? 0), 'balance_pairs' => $balances, 'required_kg' => $requirements, 'dispatched_kg' => (float) ($movements->dispatched ?? 0), 'received_kg' => (float) ($movements->received ?? 0), 'returned_kg' => (float) ($movements->returned ?? 0), 'net_received_kg' => $netReceived, 'compound_outstanding_kg' => $requirements - $netReceived, 'urgent_psd' => $urgent, 'overdue' => $overdue, 'active_vendors' => $activeVendors], 'vendors' => $vendors, 'components' => DB::table('components')->whereIn('id', DB::table('vendor_components')->whereIn('vendor_id', $vendors->pluck('id'))->select('component_id'))->orderBy('code')->get(), 'balance_by_vendor_component' => $balanceByVendorComponent, 'recent_imports' => $isVendor ? [] : DB::table('import_batches')->select('id', 'kind', 'status', 'file_name', 'summary', 'created_at', 'approved_at')->orderByDesc('id')->limit(5)->get()]);
+        return response()->json(['kpis' => ['psheets' => $psheets, 'orders' => $orders, 'models' => $models, 'colors' => $colors, 'total_pairs' => (int) ($quantities->total_pairs ?? 0), 'balance_pairs' => $balances, 'required_kg' => $requirements, 'dispatched_kg' => (float) ($movements->dispatched ?? 0), 'received_kg' => (float) ($movements->received ?? 0), 'returned_kg' => (float) ($movements->returned ?? 0), 'net_received_kg' => $netReceived, 'compound_outstanding_kg' => $requirements - $netReceived, 'urgent_psd' => $urgent, 'overdue' => $overdue, 'active_vendors' => $activeVendors], 'vendors' => $vendors, 'components' => DB::table('components')->whereIn('id', DB::table('vendor_components')->whereIn('vendor_id', $vendors->pluck('id'))->select('component_id'))->orderBy('code')->get(), 'balance_by_vendor_component' => $balanceByVendorComponent, 'balance_order_available' => $balanceSnapshot['available'], 'recent_imports' => $isVendor ? [] : DB::table('import_batches')->select('id', 'kind', 'status', 'file_name', 'summary', 'created_at', 'approved_at')->orderByDesc('id')->limit(5)->get()]);
     }
 
     public function balanceContractDetails(Request $request)
@@ -344,6 +344,22 @@ class ApiController extends Controller
         }
 
         return response()->json(['batch_id' => $batch, 'kind' => $data['kind'], 'file_name' => $file->getClientOriginalName(), 'preview' => $parsed]);
+    }
+
+    public function installBalanceOrderTemplate(Request $request, DailyBalanceWorkbookService $generator)
+    {
+        if ($request->user()?->role !== 'admin') {
+            return response()->json(['message' => 'Hanya admin dapat memasang workbook Balance Order awal.'], 403);
+        }
+
+        $data = $request->validate(['file' => 'required|file|mimes:xlsx,xlsm|max:20480']);
+        try {
+            $filename = $generator->installInitialBalanceOrder($data['file']->getRealPath());
+        } catch (Throwable $exception) {
+            throw ValidationException::withMessages(['file' => ['Workbook Balance Order awal gagal dipasang: '.$exception->getMessage()]]);
+        }
+
+        return response()->json(['ok' => true, 'filename' => $filename, 'message' => 'Workbook Balance Order awal sudah aktif.']);
     }
 
     public function generateDailyBalance(Request $request, DailyBalanceWorkbookService $generator)
@@ -590,7 +606,13 @@ class ApiController extends Controller
         }
         $status = $request->query('status', 'pending');
         abort_unless(in_array($status, ['pending', 'sent'], true), 422);
-        $query = DB::table('compound_requirements')->join('vendors', 'vendors.id', '=', 'compound_requirements.vendor_id')->join('components', 'components.id', '=', 'compound_requirements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_requirements.contract_id')->select('vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code', 'compound_requirements.tooling', 'compound_requirements.formula', 'compound_requirements.model', 'compound_requirements.color', 'compound_requirements.pairs', 'compound_requirements.required_kg', 'compound_requirements.source_row', 'compound_requirements.id');
+        $vendorCode = strtoupper(trim((string) $request->query('vendor', 'ALL')));
+        $vendor = null;
+        if ($vendorCode !== 'ALL') {
+            $vendor = DB::table('vendors')->where('code', $vendorCode)->first();
+            abort_unless($vendor, 422, 'Vendor ekspor tidak dikenal.');
+        }
+        $query = DB::table('compound_requirements')->join('vendors', 'vendors.id', '=', 'compound_requirements.vendor_id')->join('components', 'components.id', '=', 'compound_requirements.component_id')->leftJoin('subcontract_contracts', 'subcontract_contracts.id', '=', 'compound_requirements.contract_id')->select('vendors.name as vendor', 'components.code as component', 'subcontract_contracts.contract_code', 'compound_requirements.tooling', 'compound_requirements.formula', 'compound_requirements.model', 'compound_requirements.color', 'compound_requirements.pairs', 'compound_requirements.required_kg', 'compound_requirements.source_row', 'compound_requirements.id')->when($vendor, fn ($q) => $q->where('vendors.id', $vendor->id));
         $rows = $query->orderBy('vendors.name')->orderBy('subcontract_contracts.contract_code')->orderBy('compound_requirements.model')->get();
         $movementRows = DB::table('compound_movements')
             ->whereNotNull('compound_requirement_id')
@@ -629,7 +651,7 @@ class ApiController extends Controller
         }
         $book = new Spreadsheet;
         $sheet = $book->getActiveSheet();
-        $sheet->setTitle($status === 'sent' ? 'Sudah Dikirim' : 'Belum Dikirim');
+        $sheet->setTitle($vendorCode === 'ALL' ? 'ALL VENDORS' : $vendorCode);
         $headers = ['TOOLING', 'FORMULA MATERIAL', 'MODEL NAME', 'COLOR', 'QTY (PRS)', 'NEED ACT (KG)', 'OUT WH (KG)', 'BALANCE (KG)', 'CONTRACT', 'LOT NUMBER', 'STATUS MTL', 'VENDOR', 'COMPONENT', 'PRINT ROW'];
         $firstDateColumn = count($headers) + 1;
         foreach ($movementDates as $i => $date) {
@@ -641,7 +663,7 @@ class ApiController extends Controller
         $sheet->mergeCells("A1:{$lastColumn}1");
         $sheet->setCellValue('A1', 'PT SHOETOWN FOOTWEAR INDUSTRIAL');
         $sheet->mergeCells('A2:N2');
-        $sheet->setCellValue('A2', 'COMPOUND TRACKING · '.($status === 'sent' ? 'SUDAH DIKIRIM' : 'BELUM DIKIRIM').' · ALL VENDORS');
+        $sheet->setCellValue('A2', 'COMPOUND TRACKING · '.($status === 'sent' ? 'SUDAH DIKIRIM' : 'BELUM DIKIRIM').' · '.($vendor->name ?? 'ALL VENDORS'));
         $sheet->fromArray($headers, null, 'A3');
         $line = 4;
         foreach ($includedRows as $row) {
@@ -715,7 +737,7 @@ class ApiController extends Controller
         $sheet->getPageSetup()->setFitToWidth(1)->setFitToHeight(0);
         $sheet->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 3);
         $sheet->getPageMargins()->setTop(0.35)->setBottom(0.35)->setLeft(0.25)->setRight(0.25);
-        $filename = 'Compound_'.($status === 'sent' ? 'Sudah_Dikirim' : 'Belum_Dikirim').'_'.now()->format('Ymd_His').'.xlsx';
+        $filename = 'Compound_'.$vendorCode.'_'.($status === 'sent' ? 'Sudah_Dikirim' : 'Belum_Dikirim').'_'.now()->format('Ymd_His').'.xlsx';
         $path = storage_path('app/exports/'.$filename);
         if (! is_dir(dirname($path))) {
             mkdir(dirname($path), 0775, true);

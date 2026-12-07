@@ -42,6 +42,7 @@ Route::middleware(['auth:sanctum', 'role.access'])->group(function () {
     Route::get('/reports/{type}/export', [ApiController::class, 'exportReport']);
     Route::post('/logout', [ApiController::class, 'logout']);
     Route::post('/imports', [ApiController::class, 'upload']);
+    Route::post('/mps-balance/template', [ApiController::class, 'installBalanceOrderTemplate']);
     Route::post('/mps-balance/generate', [ApiController::class, 'generateDailyBalance']);
     Route::post('/mps-balance/contracts', [ApiController::class, 'appendBalanceContracts']);
     Route::get('/mps-balance/contract-balances', [ApiController::class, 'balanceContractDetails']);

@@ -12,6 +12,35 @@ class DailyBalanceWorkbookService
 {
     private const ORDER_TEMPLATE = 'balance_order_template.xlsx';
 
+    public function installInitialBalanceOrder(string $sourcePath): string
+    {
+        $currentPath = storage_path('app/state/balance_order_current.xlsx');
+        $templatePath = storage_path('app/templates/'.self::ORDER_TEMPLATE);
+        if (is_file($currentPath) || is_file($templatePath)) {
+            throw new RuntimeException('Workbook Balance Order sudah tersedia.');
+        }
+
+        $reader = IOFactory::createReaderForFile($sourcePath);
+        $sheets = $reader->listWorksheetNames($sourcePath);
+        $missingSheets = array_diff(['OS', 'ST', 'FB'], $sheets);
+        if ($missingSheets !== []) {
+            throw new RuntimeException('Workbook dasar harus memiliki sheet OS, ST, dan FB.');
+        }
+
+        $directory = dirname($currentPath);
+        if (! is_dir($directory) && ! mkdir($directory, 0775, true) && ! is_dir($directory)) {
+            throw new RuntimeException('Folder Balance Order aktif tidak dapat dibuat.');
+        }
+
+        $temporaryPath = $currentPath.'.'.bin2hex(random_bytes(6)).'.upload';
+        if (! copy($sourcePath, $temporaryPath) || ! rename($temporaryPath, $currentPath)) {
+            @unlink($temporaryPath);
+            throw new RuntimeException('Workbook Balance Order awal gagal disimpan.');
+        }
+
+        return basename($currentPath);
+    }
+
     /**
      * @return array{filename:string,matched_rows:int,unmatched_rows:int,ambiguous_rows:int,updated_size_cells:int}
      */

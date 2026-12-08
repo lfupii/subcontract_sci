@@ -4,6 +4,7 @@ namespace App\Services;
 
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\IOFactory;
+use Illuminate\Support\Facades\Cache;
 use Throwable;
 
 class BalanceOrderDashboardService
@@ -11,18 +12,29 @@ class BalanceOrderDashboardService
     /** @return array{available:bool,active_psheets:int,vendor_components:array,vendors:array} */
     public function summarize(?string $vendorFilter = null): array
     {
-        ini_set('memory_limit', (string) config('imports.memory_limit', '512M'));
-
-        $path = storage_path('app/state/balance_order_current.xlsx');
-        if (! is_file($path)) {
-            $exports = glob(storage_path('app/exports/*.xlsx')) ?: [];
-            $exports = array_values(array_filter($exports, fn (string $file) => preg_match('/^(?:\d{4} Balance Order Subcontract|Balance Order Subcontract \d{4})\.xlsx$/', basename($file))));
-            usort($exports, fn (string $a, string $b) => filemtime($b) <=> filemtime($a));
-            $path = $exports[0] ?? storage_path('app/templates/balance_order_template.xlsx');
-        }
+        $path = $this->balanceOrderPath();
         if (! is_file($path)) {
             return ['available' => false, 'active_psheets' => 0, 'vendor_components' => [], 'vendors' => []];
         }
+
+        // The Balance Order workbook can be large, and PHP's shared-hosting
+        // default of 30 seconds is too short for its first summary pass.
+        @set_time_limit(180);
+
+        $cacheKey = 'balance-order-dashboard:'.hash('sha256', implode('|', [
+            $path,
+            (string) filemtime($path),
+            (string) filesize($path),
+            $vendorFilter ?? 'ALL',
+        ]));
+
+        return Cache::remember($cacheKey, now()->addMinutes(15), fn (): array => $this->readSummary($path, $vendorFilter));
+    }
+
+    /** @return array{available:bool,active_psheets:int,vendor_components:array,vendors:array} */
+    private function readSummary(string $path, ?string $vendorFilter): array
+    {
+        ini_set('memory_limit', (string) config('imports.memory_limit', '512M'));
 
         $reader = IOFactory::createReaderForFile($path);
         $reader->setReadDataOnly(true);
@@ -133,6 +145,20 @@ class BalanceOrderDashboardService
         }
 
         return ['available' => true, 'active_psheets' => count($allPsheets), 'vendor_components' => $vendorComponents, 'vendors' => array_values($vendors)];
+    }
+
+    private function balanceOrderPath(): string
+    {
+        $path = storage_path('app/state/balance_order_current.xlsx');
+        if (is_file($path)) {
+            return $path;
+        }
+
+        $exports = glob(storage_path('app/exports/*.xlsx')) ?: [];
+        $exports = array_values(array_filter($exports, fn (string $file) => preg_match('/^(?:\d{4} Balance Order Subcontract|Balance Order Subcontract \d{4})\.xlsx$/', basename($file))));
+        usort($exports, fn (string $a, string $b) => filemtime($b) <=> filemtime($a));
+
+        return $exports[0] ?? storage_path('app/templates/balance_order_template.xlsx');
     }
 
     private function numericValue($cell): float
